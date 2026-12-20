@@ -8,3 +8,13 @@ wheels/
 
 # Virtual environments
 .venv
+
+# keep dir structure, ignore contents
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# marimo
+__marimo__/
+
