@@ -1,0 +1,15 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: ruff format
+        entry: uv run ruff format
+        language: system
+        types: [python]
+
+      - id: copy-marimo-ipynb
+        name: copy marimo ipynb snapshots next to notebooks
+        entry: uv run python scripts/copy_marimo_ipynb.py
+        language: system
+        files: ^notebooks/.*\.py$
+        pass_filenames: true
