@@ -1,3 +1,4 @@
+import numpy as np
 import polars as pl
 import cartopy as cpy
 import seaborn as sns
@@ -124,18 +125,24 @@ def plot_stations_as_graph(
     return fig
 
 
-def plot_station_features_df(df, station_id, features, start=None, end=None):
+def plot_station_features_df(df, station_id, features, start=None, end=None, axes=None):
     d = df.filter(pl.col("station_id") == station_id).sort("datetime")
     if start is not None and end is not None:
         d = d.filter(pl.col("datetime").is_between(start, end, closed="left"))
 
-    fig, axes = plt.subplots(
-        len(features),
-        1,
-        figsize=(14, 1 * len(features)),
-        sharex=True,
-        constrained_layout=True,
-    )
+    if axes is None:
+        fig, axes = plt.subplots(
+            len(features),
+            1,
+            figsize=(14, len(features)),
+            sharex=True,
+            constrained_layout=True,
+        )
+    else:
+        fig = axes[0].figure
+
+    axes = np.atleast_1d(axes)
+
     t = d["datetime"].to_numpy()
 
     for ax, f in zip(axes, features):
