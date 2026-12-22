@@ -1,0 +1,39 @@
+import numpy as np
+
+
+class Scaler:
+    def __init__(self, feature_idx: list[int]):
+        self.feature_idx = feature_idx
+        self.mean_ = None
+        self.std_ = None
+
+    def fit(self, arr: np.ndarray):
+        n_features = arr.shape[-1]
+
+        self.mean_ = np.zeros(n_features, dtype=np.float32)
+        self.std_ = np.ones(n_features, dtype=np.float32)
+
+        sub = arr[:, :, self.feature_idx]
+        self.mean_[self.feature_idx] = sub.mean(axis=(0, 1))
+
+        std = sub.std(axis=(0, 1))
+        self.std_[self.feature_idx] = np.where(std > 0, std, 1.0)
+
+        return self
+
+    def transform(self, arr: np.ndarray) -> np.ndarray:
+        self._check_fitted()
+        return ((arr - self.mean_) / self.std_).astype(np.float32)
+
+    def fit_transform(self, arr: np.ndarray) -> np.ndarray:
+        return self.fit(arr).transform(arr)
+
+    def inverse_transform(self, arr: np.ndarray) -> np.ndarray:
+        self._check_fitted()
+        return arr * self.std_ + self.mean_
+
+    def _check_fitted(self):
+        if self.mean_ is None:
+            raise RuntimeError(
+                "Scaler not fitted. Call fit() on the training array first."
+            )

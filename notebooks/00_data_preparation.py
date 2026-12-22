@@ -7,7 +7,7 @@ app = marimo.App(width="medium", auto_download=["ipynb"])
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    # Data Loading and Preprocessing
+    # Data Preparation
     """)
 
 
