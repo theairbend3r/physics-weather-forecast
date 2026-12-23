@@ -18,6 +18,7 @@ def _():
     import datetime
     import functools
     from pathlib import Path
+    from typing import Literal
     from dataclasses import dataclass, field, asdict
 
     import scipy as sp
@@ -29,21 +30,27 @@ def _():
     import matplotlib.pyplot as plt
 
     import torch
-    import ignite
     import torch_geometric
 
+    from ignite.metrics import Loss, RootMeanSquaredError
     from ignite.engine import (
         Events,
-        create_supervised_evaluator,
         create_supervised_trainer,
+        create_supervised_evaluator,
     )
 
     import physics_weather_forecast as pwf
 
     SEED = 99
     return (
+        Events,
+        Literal,
+        Loss,
         Path,
+        RootMeanSquaredError,
         asdict,
+        create_supervised_evaluator,
+        create_supervised_trainer,
         dataclass,
         datetime,
         field,
@@ -58,11 +65,12 @@ def _():
 
 
 @app.cell
-def _(Path, dataclass, datetime, field):
+def _(Path, dataclass, datetime, field, torch):
     @dataclass(frozen=True)
     class Config:
         # experiment
         seed: int = 99
+        device: str = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         # data
         stations_data_path: Path = Path("./data/meta/stations_meta.csv")
@@ -121,6 +129,16 @@ def _(pwf):
         max_km=100,
     )
     return (data,)
+
+
+@app.cell
+def _(data):
+    data.weather_df
+
+
+@app.cell
+def _(data):
+    data.feature_to_idx
 
 
 @app.cell(hide_code=True, expand_output=True)
@@ -196,6 +214,11 @@ def _(cfg, data, pwf):
         feature_to_idx=data.feature_to_idx,
     )
 
+    assert train_arr.shape[-1] == len(data.feature_to_idx), (
+        train_arr.shape,
+        len(data.feature_to_idx),
+    )
+
     train_arr_scaled, val_arr_scaled, test_arr_scaled, scaler = (
         pwf.preprocess.scale_feature(
             train_arr=train_arr,
@@ -220,6 +243,11 @@ def _(mo):
     mo.md(r"""
     ## Create dataset
     """)
+
+
+@app.cell
+def _(train_arr_scaled):
+    train_arr_scaled.shape
 
 
 @app.cell
@@ -251,38 +279,42 @@ def _(cfg, data, test_arr_scaled, torch, train_arr_scaled, val_arr_scaled):
 
     g = torch.Generator().manual_seed(cfg.seed)
 
+    train_dataset = Dataset(
+        arr=train_arr_scaled,
+        history_len=cfg.history_hours,
+        forecast_len=cfg.forecast_hours,
+        output_idx=data.feature_to_idx[cfg.output_feature],
+    )
+    val_dataset = Dataset(
+        arr=val_arr_scaled,
+        history_len=cfg.history_hours,
+        forecast_len=cfg.forecast_hours,
+        output_idx=data.feature_to_idx[cfg.output_feature],
+    )
+    test_dataset = Dataset(
+        arr=test_arr_scaled,
+        history_len=cfg.history_hours,
+        forecast_len=cfg.forecast_hours,
+        output_idx=data.feature_to_idx[cfg.output_feature],
+    )
+
     train_loader = torch.utils.data.DataLoader(
-        dataset=Dataset(
-            arr=train_arr_scaled,
-            history_len=cfg.history_hours,
-            forecast_len=cfg.forecast_hours,
-            output_idx=data.feature_to_idx[cfg.output_feature],
-        ),
+        dataset=train_dataset,
         batch_size=cfg.batch_size,
         shuffle=True,
         generator=g,
     )
     val_loader = torch.utils.data.DataLoader(
-        dataset=Dataset(
-            arr=val_arr_scaled,
-            history_len=cfg.history_hours,
-            forecast_len=cfg.forecast_hours,
-            output_idx=data.feature_to_idx[cfg.output_feature],
-        ),
+        dataset=val_dataset,
         batch_size=cfg.batch_size,
         shuffle=False,
     )
     test_loader = torch.utils.data.DataLoader(
-        dataset=Dataset(
-            arr=test_arr_scaled,
-            history_len=cfg.history_hours,
-            forecast_len=cfg.forecast_hours,
-            output_idx=data.feature_to_idx[cfg.output_feature],
-        ),
+        dataset=test_dataset,
         batch_size=cfg.batch_size,
         shuffle=False,
     )
-    return test_loader, train_loader, val_loader
+    return test_dataset, train_dataset, val_dataset
 
 
 @app.cell(hide_code=True)
@@ -293,115 +325,64 @@ def _(mo):
 
 
 @app.cell
-def _(dataclass, np):
+def _(Literal, dataclass, np, torch):
     @dataclass(frozen=True)
     class Result:
         model: str
-        features: str | None
+        model_type: Literal["shared_station", "per_station"]
+        input_features: str | None
+        output_feature: str
         train_rmse: float | None
         val_rmse: float
         test_rmse: float
 
-    def arr_from_dataloader(dataloader):
+    # def arr_from_dataloader(dataloader):
+    #     x_arr, y_arr = [], []
+
+    #     for x, y in dataloader:
+    #         x_arr.append(x.numpy())
+    #         y_arr.append(y.numpy())
+
+    #     x_arr = np.concatenate(x_arr)
+    #     x_arr = np.moveaxis(x_arr, 1, 0)  # (station, hours, history, features)
+    #     y_arr = np.concatenate(y_arr)
+    #     y_arr = np.moveaxis(y_arr, 1, 0)  # (station, hours)
+
+    #     return x_arr, y_arr
+
+    def arr_from_dataset(dataset):
         x_arr, y_arr = [], []
+        for i in range(len(dataset)):
+            x, y = dataset[i]
+            x_arr.append(x)
+            y_arr.append(y)
 
-        for x, y in dataloader:
-            x_arr.append(x.numpy())
-            y_arr.append(y.numpy())
+        x_arr = torch.stack(x_arr)
+        y_arr = torch.stack(y_arr)
 
-        x_arr = np.concatenate(x_arr)
-        x_arr = np.moveaxis(x_arr, 1, 0)  # (station, hours, history, features)
-        y_arr = np.concatenate(y_arr)
-        y_arr = np.moveaxis(y_arr, 1, 0)  # (station, hours)
+        # (station, hours, history, features)
+        x_arr = np.moveaxis(x_arr.numpy(), 0, 1)
+
+        # (station, hours)
+        y_arr = np.moveaxis(y_arr.numpy(), 0, 1)
 
         return x_arr, y_arr
 
-    return Result, arr_from_dataloader
-
-
-@app.cell(hide_code=True)
-def _(mo):
-    mo.md(r"""
-    ### Model: persistence
-
-    Temp after N hours remais the same.
-    """)
-
-
-@app.cell
-def _(Result, asdict, pl):
-    def model_persistence(df, splits, forecast_hours, output_feature):
-        train_df = df.filter(
-            pl.col("datetime").is_between(*splits["train"], closed="left")
-        ).select(["station_id", "datetime", output_feature])
-        val_df = df.filter(pl.col("datetime").is_between(*splits["val"], closed="left"))
-        test_df = df.filter(
-            pl.col("datetime").is_between(*splits["test"], closed="left")
-        )
-
-        train_error_df = (
-            train_df.sort("station_id", "datetime")
-            .select(["station_id", "datetime", output_feature])
-            .with_columns(
-                true_future_output=pl.col(output_feature)
-                .shift(-forecast_hours)
-                .over("station_id")
-            )
-            .drop_nulls("true_future_output")
-            .with_columns(error=pl.col(output_feature) - pl.col("true_future_output"))
-        )
-
-        val_error_df = (
-            val_df.sort("station_id", "datetime")
-            .select(["station_id", "datetime", output_feature])
-            .with_columns(
-                true_future_output=pl.col(output_feature)
-                .shift(-forecast_hours)
-                .over("station_id")
-            )
-            .drop_nulls("true_future_output")
-            .with_columns(error=pl.col(output_feature) - pl.col("true_future_output"))
-        )
-
-        test_error_df = (
-            test_df.sort("station_id", "datetime")
-            .select(["station_id", "datetime", output_feature])
-            .with_columns(
-                true_future_output=pl.col(output_feature)
-                .shift(-forecast_hours)
-                .over("station_id")
-            )
-            .drop_nulls("true_future_output")
-            .with_columns(error=pl.col(output_feature) - pl.col("true_future_output"))
-        )
-
-        train_rmse = (train_error_df["error"] ** 2).mean() ** 0.5
-        val_rmse = (val_error_df["error"] ** 2).mean() ** 0.5
-        test_rmse = (test_error_df["error"] ** 2).mean() ** 0.5
-
-        return asdict(
-            Result(
-                model="persistence",
-                features=output_feature,
-                train_rmse=train_rmse,
-                val_rmse=val_rmse,
-                test_rmse=test_rmse,
-            )
-        )
-
-    return (model_persistence,)
+    return Result, arr_from_dataset
 
 
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
     ### Model: average diurnal cycle
+
+    Predicted output is the average of (ordinal) daily output per station
     """)
 
 
 @app.cell(hide_code=True)
 def _(Result, asdict, pl):
-    def model_diurnal(df, splits, forecast_hours, output_feature):
+    def model_diurnal_per_station(df, splits, forecast_hours, output_feature):
         train_df = df.filter(
             pl.col("datetime").is_between(*splits["train"], closed="left")
         ).select(["station_id", "datetime", output_feature])
@@ -483,52 +464,133 @@ def _(Result, asdict, pl):
         return asdict(
             Result(
                 model="diurnal",
-                features=output_feature,
+                model_type="per_station",
+                input_features=output_feature,
+                output_feature=output_feature,
                 train_rmse=None,
                 val_rmse=val_rmse,
                 test_rmse=test_rmse,
             )
         )
 
-    return (model_diurnal,)
+    return (model_diurnal_per_station,)
 
 
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ### Model: linear regression
+    ### Model: persistence
+
+    Temp after N hours remains the same.
+    """)
+
+
+@app.cell(hide_code=True)
+def _(Result, asdict, pl):
+    def model_persistence_per_station(df, splits, forecast_hours, output_feature):
+        train_df = df.filter(
+            pl.col("datetime").is_between(*splits["train"], closed="left")
+        ).select(["station_id", "datetime", output_feature])
+        val_df = df.filter(pl.col("datetime").is_between(*splits["val"], closed="left"))
+        test_df = df.filter(
+            pl.col("datetime").is_between(*splits["test"], closed="left")
+        )
+
+        train_error_df = (
+            train_df.sort("station_id", "datetime")
+            .select(["station_id", "datetime", output_feature])
+            .with_columns(
+                true_future_output=pl.col(output_feature)
+                .shift(-forecast_hours)
+                .over("station_id")
+            )
+            .drop_nulls("true_future_output")
+            .with_columns(error=pl.col(output_feature) - pl.col("true_future_output"))
+        )
+
+        val_error_df = (
+            val_df.sort("station_id", "datetime")
+            .select(["station_id", "datetime", output_feature])
+            .with_columns(
+                true_future_output=pl.col(output_feature)
+                .shift(-forecast_hours)
+                .over("station_id")
+            )
+            .drop_nulls("true_future_output")
+            .with_columns(error=pl.col(output_feature) - pl.col("true_future_output"))
+        )
+
+        test_error_df = (
+            test_df.sort("station_id", "datetime")
+            .select(["station_id", "datetime", output_feature])
+            .with_columns(
+                true_future_output=pl.col(output_feature)
+                .shift(-forecast_hours)
+                .over("station_id")
+            )
+            .drop_nulls("true_future_output")
+            .with_columns(error=pl.col(output_feature) - pl.col("true_future_output"))
+        )
+
+        train_rmse = (train_error_df["error"] ** 2).mean() ** 0.5
+        val_rmse = (val_error_df["error"] ** 2).mean() ** 0.5
+        test_rmse = (test_error_df["error"] ** 2).mean() ** 0.5
+
+        return asdict(
+            Result(
+                model="persistence",
+                model_type="per_station",
+                input_features=output_feature,
+                output_feature=output_feature,
+                train_rmse=train_rmse,
+                val_rmse=val_rmse,
+                test_rmse=test_rmse,
+            )
+        )
+
+    return (model_persistence_per_station,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Model: classical ML
+    """)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    #### Per station
     """)
 
 
 @app.cell
-def _(Result, arr_from_dataloader, asdict, data, np, sk):
-    def model_classical_ml(
-        train_loader,
-        val_loader,
-        test_loader,
+def _(Result, arr_from_dataset, asdict, data, np, sk):
+    def model_ml_per_station(
+        train_dataset,
+        val_dataset,
+        test_dataset,
+        input_features,
         output_feature,
-        use_all_features_as_input: bool,
-        output_idx,
+        feature_to_idx,
         scaler,
         model_name,
         model_fn,
     ):
-        x_train, y_train = arr_from_dataloader(dataloader=train_loader)
-        x_val, y_val = arr_from_dataloader(dataloader=val_loader)
-        x_test, y_test = arr_from_dataloader(dataloader=test_loader)
+        x_train, y_train = arr_from_dataset(dataset=train_dataset)
+        x_val, y_val = arr_from_dataset(dataset=val_dataset)
+        x_test, y_test = arr_from_dataset(dataset=test_dataset)
 
-        std = scaler.std_[output_idx]
+        in_idx = [feature_to_idx[f] for f in input_features]
+        out_idx = feature_to_idx[output_feature]
+        std = scaler.std_[out_idx]
 
-        if not use_all_features_as_input:
-            x_train = x_train[..., output_idx]
-            x_val = x_val[..., output_idx]
-            x_test = x_test[..., output_idx]
+        x_train = x_train[..., in_idx]
+        x_val = x_val[..., in_idx]
+        x_test = x_test[..., in_idx]
 
-        train_mse_per_station, val_mse_per_station, test_mse_per_station = (
-            [],
-            [],
-            [],
-        )
+        y_train_pred, y_val_pred, y_test_pred = [], [], []
         for s in data.station_to_idx.values():
             model = model_fn()
 
@@ -542,36 +604,361 @@ def _(Result, arr_from_dataloader, asdict, data, np, sk):
 
             model.fit(xtr, y_train[s, ...])
 
-            y_train_pred = model.predict(xtr)
-            y_val_pred = model.predict(xvl)
-            y_test_pred = model.predict(xte)
+            y_train_pred.append(model.predict(xtr))
+            y_val_pred.append(model.predict(xvl))
+            y_test_pred.append(model.predict(xte))
 
-            train_mse_per_station.append(
-                sk.metrics.mean_squared_error(y_train[s, ...], y_train_pred)
-            )
-            val_mse_per_station.append(
-                sk.metrics.mean_squared_error(y_val[s, ...], y_val_pred)
-            )
-            test_mse_per_station.append(
-                sk.metrics.mean_squared_error(y_test[s, ...], y_test_pred)
-            )
+        y_train_pred = np.concatenate(y_train_pred)
+        y_val_pred = np.concatenate(y_val_pred)
+        y_test_pred = np.concatenate(y_test_pred)
 
-        train_rmse = float(np.sqrt(np.array(train_mse_per_station).mean()) * std)
-        val_rmse = float(np.sqrt(np.array(val_mse_per_station).mean()) * std)
-        test_rmse = float(np.sqrt(np.array(test_mse_per_station).mean()) * std)
+        train_rmse = (
+            sk.metrics.root_mean_squared_error(y_train.flatten(), y_train_pred) * std
+        )
+        val_rmse = sk.metrics.root_mean_squared_error(y_val.flatten(), y_val_pred) * std
+        test_rmse = (
+            sk.metrics.root_mean_squared_error(y_test.flatten(), y_test_pred) * std
+        )
 
-        feat = "all" if use_all_features_as_input else output_feature
         return asdict(
             Result(
                 model=model_name,
-                features=feat,
+                model_type="per_station",
+                input_features=",".join(input_features),
+                output_feature=output_feature,
                 train_rmse=train_rmse,
                 val_rmse=val_rmse,
                 test_rmse=test_rmse,
             )
         )
 
-    return (model_classical_ml,)
+    return (model_ml_per_station,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    #### Shared across stations
+    """)
+
+
+@app.cell
+def _(Result, arr_from_dataset, asdict, sk):
+    def model_ml_shared_station(
+        train_dataset,
+        val_dataset,
+        test_dataset,
+        input_features,
+        output_feature,
+        feature_to_idx,
+        scaler,
+        model_name,
+        model_fn,
+    ):
+        x_train, y_train = arr_from_dataset(dataset=train_dataset)
+        x_val, y_val = arr_from_dataset(dataset=val_dataset)
+        x_test, y_test = arr_from_dataset(dataset=test_dataset)
+
+        in_idx = [feature_to_idx[f] for f in input_features]
+        out_idx = feature_to_idx[output_feature]
+        std = scaler.std_[out_idx]
+
+        x_train = x_train[..., in_idx].reshape(x_train.shape[0] * x_train.shape[1], -1)
+        x_val = x_val[..., in_idx].reshape(x_val.shape[0] * x_val.shape[1], -1)
+        x_test = x_test[..., in_idx].reshape(x_test.shape[0] * x_test.shape[1], -1)
+
+        y_train = y_train.flatten()
+        y_val = y_val.flatten()
+        y_test = y_test.flatten()
+
+        model = model_fn()
+        model.fit(x_train, y_train)
+
+        y_train_pred = model.predict(x_train)
+        y_val_pred = model.predict(x_val)
+        y_test_pred = model.predict(x_test)
+
+        return asdict(
+            Result(
+                model=model_name,
+                model_type="shared_station",
+                input_features=",".join(input_features),
+                output_feature=output_feature,
+                train_rmse=sk.metrics.root_mean_squared_error(y_train, y_train_pred)
+                * std,
+                val_rmse=sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std,
+                test_rmse=sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std,
+            )
+        )
+
+    return (model_ml_shared_station,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Model: MLP
+    """)
+
+
+@app.cell
+def _(
+    Events,
+    Loss,
+    RootMeanSquaredError,
+    create_supervised_evaluator,
+    create_supervised_trainer,
+    np,
+    torch,
+):
+    class MLP(torch.nn.Module):
+        def __init__(self, n_input, n_hidden: list[int], n_output):
+            super().__init__()
+
+            layers = []
+            n = n_input
+
+            for h in n_hidden:
+                layers += [torch.nn.Linear(n, h), torch.nn.ReLU()]
+                n = h
+
+            layers.append(torch.nn.Linear(n, n_output))
+
+            self.net = torch.nn.Sequential(*layers)
+
+        def forward(self, x):
+            y = self.net(x)
+
+            return y
+
+    def train_nn(
+        model,
+        train_loader,
+        val_loader,
+        prepare_batch,
+        output_transform,
+        criterion,
+        optimizer,
+        max_epochs,
+        log_interval,
+        device,
+        verbose,
+    ):
+        model = model.to(device)
+        trainer = create_supervised_trainer(
+            model,
+            optimizer,
+            criterion,
+            device=device,
+            prepare_batch=prepare_batch,
+            # output_transform=output_transform,
+        )
+
+        metrics = {"loss": Loss(criterion), "rmse": RootMeanSquaredError()}
+
+        train_evaluator = create_supervised_evaluator(
+            model,
+            metrics=metrics,
+            device=device,
+            prepare_batch=prepare_batch,
+            # output_transform=output_transform,
+        )
+        val_evaluator = create_supervised_evaluator(
+            model,
+            metrics=metrics,
+            device=device,
+            prepare_batch=prepare_batch,
+            # output_transform=output_transform,
+        )
+
+        history = []
+
+        @trainer.on(Events.ITERATION_COMPLETED(every=log_interval))
+        def log_training_loss(engine):
+            if verbose:
+                print(
+                    f"Epoch[{engine.state.epoch}], Iter[{engine.state.iteration}] Loss: {engine.state.output:.4f}"
+                )
+
+        @trainer.on(Events.EPOCH_COMPLETED)
+        def log_results(trainer):
+            train_evaluator.run(train_loader)
+            val_evaluator.run(val_loader)
+            tm, vm = train_evaluator.state.metrics, val_evaluator.state.metrics
+            history.append((trainer.state.epoch, tm["loss"], vm["loss"], vm["rmse"]))
+            if verbose:
+                print(
+                    f"Epoch[{trainer.state.epoch}] train loss {tm['loss']:.4f} | "
+                    f"val loss {vm['loss']:.4f} val rmse {vm['rmse']:.4f}"
+                )
+
+        trainer.run(train_loader, max_epochs=max_epochs)
+
+        return model, history
+
+    @torch.no_grad()
+    def run_inference_nn(model, loader, device):
+        model = model.to(device)
+        model.eval()
+
+        y_true, y_pred = [], []
+        for x, y in loader:
+            y_pred.append(model(x.to(device)).cpu().numpy())
+            y_true.append(y.cpu().numpy())
+
+        return np.concatenate(y_true), np.concatenate(y_pred)
+
+    return MLP, train_nn
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    #### per-station
+    """)
+
+
+@app.cell
+def _():
+    # x_train, y_train = arr_from_dataset(dataset=train_dataset)
+    return
+
+
+@app.cell
+def _():
+    # x_train.shape, y_train.shape
+    return
+
+
+@app.cell
+def _():
+    # x_train[0, ...].shape, y_train[0, ...].shape
+    return
+
+
+@app.cell
+def _(arr_from_dataset, data, torch, train_nn):
+    def model_nn_mlp_per_station(
+        train_dataset,
+        val_dataset,
+        test_dataset,
+        input_features,
+        output_feature,
+        feature_to_idx,
+        scaler,
+        model_name,
+        model_fn,
+        batch_size,
+        device,
+        epochs,
+        lr,
+        log_interval,
+        seed,
+    ):
+        x_train, y_train = arr_from_dataset(dataset=train_dataset)
+        x_val, y_val = arr_from_dataset(dataset=val_dataset)
+        x_test, y_test = arr_from_dataset(dataset=test_dataset)
+
+        in_idx = [feature_to_idx[f] for f in input_features]
+        out_idx = feature_to_idx[output_feature]
+        std = scaler.std_[out_idx]
+
+        # pick required input features
+        x_train = x_train[..., in_idx]
+        x_val = x_val[..., in_idx]
+        x_test = x_test[..., in_idx]
+
+        def _make_loader(xa, ya, shuffle):
+            # [samples, history, features]
+            xt = torch.from_numpy(xa).contiguous()
+            # [samples]
+            yt = torch.from_numpy(ya).contiguous()
+
+            return torch.utils.data.DataLoader(
+                torch.utils.data.TensorDataset(xt, yt),
+                batch_size=batch_size,
+                shuffle=shuffle,
+            )
+
+        def prepare_batch(batch, device=None, non_blocking=False):
+            # x: [batch, history * features]
+            # y: [batch]
+            x, y = batch
+
+            # [batch, history * features]
+            x = x.to(device, non_blocking=non_blocking).flatten(start_dim=1)
+
+            # [batch, 1]
+            y = y.to(device, non_blocking=non_blocking).unsqueeze(-1)
+
+            return x, y
+
+        # def output_transform(x, y, y_pred, loss=None):
+        #     return y_pred.squeeze(-1), y.squeeze(-1)
+
+        y_train_pred, y_val_pred, y_test_pred = [], [], []
+
+        for s in data.station_to_idx.values():
+            torch.manual_seed(seed)
+
+            model = model_fn()
+
+            model, _ = train_nn(
+                model=model,
+                train_loader=_make_loader(x_train[s], y_train[s], shuffle=True),
+                val_loader=_make_loader(x_val[s], y_val[s], shuffle=False),
+                prepare_batch=prepare_batch,
+                output_transform=None,
+                criterion=torch.nn.MSELoss(),
+                optimizer=torch.optim.Adam(model.parameters(), lr=lr),
+                max_epochs=epochs,
+                log_interval=log_interval,
+                device=device,
+                verbose=False,
+            )
+
+    return (model_nn_mlp_per_station,)
+
+
+@app.cell
+def _(
+    MLP,
+    cfg,
+    data,
+    model_nn_mlp_per_station,
+    scaler,
+    test_dataset,
+    train_dataset,
+    val_dataset,
+):
+    model_nn_mlp_per_station(
+        train_dataset=train_dataset,
+        val_dataset=val_dataset,
+        test_dataset=test_dataset,
+        input_features=data.features,
+        output_feature=cfg.output_feature,
+        feature_to_idx=data.feature_to_idx,
+        scaler=scaler,
+        model_name="mlp",
+        model_fn=lambda: MLP(
+            n_input=cfg.history_hours * len(data.features),
+            n_hidden=[128, 64],
+            n_output=1,
+        ),
+        batch_size=cfg.batch_size,
+        device=cfg.device,
+        epochs=30,
+        lr=1e-3,
+        log_interval=10,
+        seed=cfg.seed,
+    )
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    #### shared across stations
+    """)
 
 
 @app.cell(hide_code=True)
@@ -585,54 +972,122 @@ def _(mo):
 def _(
     cfg,
     data,
-    model_classical_ml,
-    model_diurnal,
-    model_persistence,
+    model_diurnal_per_station,
+    model_ml_per_station,
+    model_ml_shared_station,
+    model_persistence_per_station,
     pl,
     scaler,
     sk,
-    test_loader,
-    train_loader,
-    val_loader,
+    test_dataset,
+    train_dataset,
+    val_dataset,
 ):
     results = [
-        model_diurnal(
+        model_diurnal_per_station(
             df=data.weather_df,
             splits=cfg.splits,
             forecast_hours=cfg.forecast_hours,
             output_feature=cfg.output_feature,
         ),
-        model_persistence(
+        model_persistence_per_station(
             df=data.weather_df,
             splits=cfg.splits,
             forecast_hours=cfg.forecast_hours,
             output_feature=cfg.output_feature,
         ),
-        model_classical_ml(
-            train_loader=train_loader,
-            val_loader=val_loader,
-            test_loader=test_loader,
+        model_ml_per_station(
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            input_features=["temp_c"],
             output_feature=cfg.output_feature,
-            use_all_features_as_input=False,
-            output_idx=data.feature_to_idx[cfg.output_feature],
+            feature_to_idx=data.feature_to_idx,
             scaler=scaler,
             model_name="linear_regression",
             model_fn=lambda: sk.linear_model.LinearRegression(),
         ),
-        model_classical_ml(
-            train_loader=train_loader,
-            val_loader=val_loader,
-            test_loader=test_loader,
+        model_ml_per_station(
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            input_features=[
+                "temp_c",
+                "dewpoint_c",
+                "wind_u_ms",
+                "wind_v_ms",
+                "radiation_wm2",
+                "precip_log1p",
+                "hour_sin",
+                "hour_cos",
+                "day_sin",
+                "day_cos",
+            ],
             output_feature=cfg.output_feature,
-            use_all_features_as_input=True,
-            output_idx=data.feature_to_idx[cfg.output_feature],
+            feature_to_idx=data.feature_to_idx,
             scaler=scaler,
             model_name="linear_regression",
             model_fn=lambda: sk.linear_model.LinearRegression(),
+        ),
+        model_ml_per_station(
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            input_features=[
+                "temp_c",
+                "dewpoint_c",
+                "wind_u_ms",
+                "wind_v_ms",
+                "radiation_wm2",
+                "precip_log1p",
+                "hour_sin",
+                "hour_cos",
+                "day_sin",
+                "day_cos",
+            ],
+            output_feature=cfg.output_feature,
+            feature_to_idx=data.feature_to_idx,
+            scaler=scaler,
+            model_name="hist_gradientboost",
+            model_fn=lambda: sk.ensemble.HistGradientBoostingRegressor(
+                max_iter=100, early_stopping=True
+            ),
+        ),
+        model_ml_shared_station(
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            test_dataset=test_dataset,
+            input_features=[
+                "temp_c",
+                "dewpoint_c",
+                "wind_u_ms",
+                "wind_v_ms",
+                "radiation_wm2",
+                "precip_log1p",
+                "hour_sin",
+                "hour_cos",
+                "day_sin",
+                "day_cos",
+                "station_x",
+                "station_y",
+                "station_altitude",
+            ],
+            output_feature=cfg.output_feature,
+            feature_to_idx=data.feature_to_idx,
+            scaler=scaler,
+            model_name="hist_gradientboost",
+            model_fn=lambda: sk.ensemble.HistGradientBoostingRegressor(
+                max_iter=100, early_stopping=True
+            ),
         ),
     ]
 
-    pl.from_dicts(results)
+    pl.from_dicts(results).with_columns(pl.col("input_features").str.split(by=","))
+
+
+@app.cell
+def _():
+    return
 
 
 @app.cell

@@ -21,7 +21,9 @@ class WeatherData:
 
 
 def load_weather_data(
-    weather_data_path: str, stations_data_path: str, max_km: float
+    weather_data_path: str,
+    stations_data_path: str,
+    max_km: float,
 ) -> WeatherData:
 
     # == weather data ====
@@ -48,6 +50,9 @@ def load_weather_data(
         "hour_cos",
         "day_sin",
         "day_cos",
+        "station_x",
+        "station_y",
+        "station_altitude",
     ]
 
     idx_to_feature = dict(enumerate(features))
@@ -62,6 +67,7 @@ def load_weather_data(
                 weather_df["station_id"].unique().sort().to_list()
             )
         )
+        .rename({"alt": "altitude"})
         .sort("station_id")
     )
 
@@ -69,6 +75,7 @@ def load_weather_data(
         lat=stations_df["lat"].to_numpy(),
         lon=stations_df["lon"].to_numpy(),
     )
+
     stations_df = stations_df.with_columns(x_km=pl.Series(x_km), y_km=pl.Series(y_km))
 
     idx_to_station = dict(enumerate(sorted(stations_df["station_id"].to_list())))
@@ -78,6 +85,18 @@ def load_weather_data(
         stations_df["station_id"].to_list()
         == weather_df["station_id"].unique().sort().to_list()
     ), "station mismatch between weather data and metadata"
+
+    # combine station coords (centered) and altitude with weather df
+    weather_df = weather_df.join(
+        stations_df.select(
+            "station_id",
+            (pl.col("x_km") - pl.col("x_km").mean()).alias("station_x"),
+            (pl.col("y_km") - pl.col("y_km").mean()).alias("station_y"),
+            "altitude",
+        ).rename({"altitude": "station_altitude"}),
+        on="station_id",
+        how="left",
+    ).sort("station_id", "datetime")
 
     # == edges ==========
     edges = pwf.graph.create_edges(
@@ -107,20 +126,31 @@ def _split_into_trainvaltest(df, splits) -> dict[str, pl.DataFrame]:
     return splits
 
 
+def _create_arr_from_df(df, station_ids: list[int], features: list[str]):
+    arr = []
+    for s in station_ids:
+        d = df.filter(pl.col("station_id") == s).sort("datetime").select(features)
+        arr.append(d.to_numpy())
+
+    arr = np.stack(arr).astype(np.float32)
+
+    return arr
+
+
 def prepare_split_arr(df, splits, station_to_idx, feature_to_idx):
     df_splits = _split_into_trainvaltest(df=df, splits=splits)
 
-    train_arr = pwf.utils.create_arr_from_df(
+    train_arr = _create_arr_from_df(
         df=df_splits["train"],
         station_ids=list(station_to_idx),
         features=list(feature_to_idx),
     )
-    val_arr = pwf.utils.create_arr_from_df(
+    val_arr = _create_arr_from_df(
         df=df_splits["val"],
         station_ids=list(station_to_idx),
         features=list(feature_to_idx),
     )
-    test_arr = pwf.utils.create_arr_from_df(
+    test_arr = _create_arr_from_df(
         df=df_splits["test"],
         station_ids=list(station_to_idx),
         features=list(feature_to_idx),
