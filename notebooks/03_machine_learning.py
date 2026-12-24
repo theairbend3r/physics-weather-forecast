@@ -99,7 +99,6 @@ def _(Path, dataclass, datetime, field, torch):
         output_feature: str = "temp_c"
         history_hours: int = 6
         forecast_hours: int = 3
-        batch_size: int = 256
 
     cfg = Config()
     return (cfg,)
@@ -235,7 +234,7 @@ def _(cfg, data, pwf):
         test_arr_scaled=test_arr_scaled,
         feature_to_idx=data.feature_to_idx,
     )
-    return scaler, test_arr_scaled, train_arr_scaled, val_arr_scaled
+    return scaler, train_arr_scaled
 
 
 @app.cell(hide_code=True)
@@ -251,15 +250,18 @@ def _(train_arr_scaled):
 
 
 @app.cell
-def _(cfg, data, test_arr_scaled, torch, train_arr_scaled, val_arr_scaled):
+def _(torch):
     class Dataset(torch.utils.data.Dataset):
-        def __init__(self, arr, history_len, forecast_len, output_idx):
+        def __init__(
+            self, arr, history_len, forecast_len, input_feature_idx, output_feature_idx
+        ):
 
             self.x = torch.from_numpy(arr)
+
             self.history_len = history_len
             self.forecast_len = forecast_len
-            self.output_idx = output_idx
-            # self.scaler_std = float(scaler_std[output_idx])
+            self.input_feature_idx = input_feature_idx
+            self.output_feature_idx = output_feature_idx
 
             self.n = self.x.shape[1] - self.history_len - self.forecast_len + 1
 
@@ -272,49 +274,12 @@ def _(cfg, data, test_arr_scaled, torch, train_arr_scaled, val_arr_scaled):
 
             row = self.x[:, t_start:t_end, :]
 
-            x = row[:, : self.history_len, :]
-            y = row[:, -1, self.output_idx]
+            x = row[:, : self.history_len, self.input_feature_idx]
+            y = row[:, -1, self.output_feature_idx]
 
             return x, y
 
-    g = torch.Generator().manual_seed(cfg.seed)
-
-    train_dataset = Dataset(
-        arr=train_arr_scaled,
-        history_len=cfg.history_hours,
-        forecast_len=cfg.forecast_hours,
-        output_idx=data.feature_to_idx[cfg.output_feature],
-    )
-    val_dataset = Dataset(
-        arr=val_arr_scaled,
-        history_len=cfg.history_hours,
-        forecast_len=cfg.forecast_hours,
-        output_idx=data.feature_to_idx[cfg.output_feature],
-    )
-    test_dataset = Dataset(
-        arr=test_arr_scaled,
-        history_len=cfg.history_hours,
-        forecast_len=cfg.forecast_hours,
-        output_idx=data.feature_to_idx[cfg.output_feature],
-    )
-
-    train_loader = torch.utils.data.DataLoader(
-        dataset=train_dataset,
-        batch_size=cfg.batch_size,
-        shuffle=True,
-        generator=g,
-    )
-    val_loader = torch.utils.data.DataLoader(
-        dataset=val_dataset,
-        batch_size=cfg.batch_size,
-        shuffle=False,
-    )
-    test_loader = torch.utils.data.DataLoader(
-        dataset=test_dataset,
-        batch_size=cfg.batch_size,
-        shuffle=False,
-    )
-    return test_dataset, train_dataset, val_dataset
+    return (Dataset,)
 
 
 @app.cell(hide_code=True)
@@ -324,7 +289,7 @@ def _(mo):
     """)
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(Literal, dataclass, np, torch):
     @dataclass(frozen=True)
     class Result:
@@ -335,20 +300,6 @@ def _(Literal, dataclass, np, torch):
         train_rmse: float | None
         val_rmse: float
         test_rmse: float
-
-    # def arr_from_dataloader(dataloader):
-    #     x_arr, y_arr = [], []
-
-    #     for x, y in dataloader:
-    #         x_arr.append(x.numpy())
-    #         y_arr.append(y.numpy())
-
-    #     x_arr = np.concatenate(x_arr)
-    #     x_arr = np.moveaxis(x_arr, 1, 0)  # (station, hours, history, features)
-    #     y_arr = np.concatenate(y_arr)
-    #     y_arr = np.moveaxis(y_arr, 1, 0)  # (station, hours)
-
-    #     return x_arr, y_arr
 
     def arr_from_dataset(dataset):
         x_arr, y_arr = [], []
@@ -565,7 +516,7 @@ def _(mo):
     """)
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(Result, arr_from_dataset, asdict, data, np, sk):
     def model_ml_per_station(
         train_dataset,
@@ -642,7 +593,7 @@ def _(mo):
     """)
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(Result, arr_from_dataset, asdict, sk):
     def model_ml_shared_station(
         train_dataset,
@@ -697,8 +648,108 @@ def _(Result, arr_from_dataset, asdict, sk):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ### Model: MLP
+    ### Model: MLP + RNN
     """)
+
+
+@app.cell
+def _(Dataset, torch):
+    def make_loader_from_arr(
+        arr,
+        history_hours,
+        forecast_hours,
+        input_feature_idx,
+        output_feature_idx,
+        batch_size,
+        shuffle,
+        seed,
+    ):
+        ds = Dataset(
+            arr=arr,
+            history_len=history_hours,
+            forecast_len=forecast_hours,
+            input_feature_idx=input_feature_idx,
+            output_feature_idx=output_feature_idx,
+        )
+
+        return torch.utils.data.DataLoader(
+            dataset=ds,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            generator=torch.Generator().manual_seed(seed) if shuffle else None,
+        )
+
+    return (make_loader_from_arr,)
+
+
+@app.cell
+def _(torch):
+    class TempMLP(torch.nn.Module):
+        def __init__(self, window=6, n_features=13, hidden=(256, 128)):
+            super().__init__()
+            layers, d_in = [], window * n_features
+
+            for h in hidden:
+                layers += [
+                    torch.nn.Linear(d_in, h),
+                    torch.nn.LayerNorm(h),
+                    torch.nn.GELU(),
+                    torch.nn.Dropout(0.1),
+                ]
+                d_in = h
+
+            self.net = torch.nn.Sequential(*layers)
+            self.head = torch.nn.Linear(d_in, 1)  # 1-step ahead
+
+        def forward(self, x):  # x: (B, S, W, F)
+            B, S, W, F = x.shape
+            z = x.reshape(B * S, W * F)  # flatten time + features
+
+            return self.head(self.net(z)).view(B, S)  # (B, S)
+
+    class MLP(torch.nn.Module):
+        def __init__(self, n_input, n_hidden, n_output):
+            super().__init__()
+            layers, d_in = [], n_input
+
+            for h in n_hidden:
+                layers += [
+                    torch.nn.Linear(d_in, h),
+                    torch.nn.LayerNorm(h),
+                    torch.nn.GELU(),
+                    torch.nn.Dropout(0.1),
+                ]
+                d_in = h
+
+            self.net = torch.nn.Sequential(*layers)
+            self.head = torch.nn.Linear(d_in, n_output)
+
+        def forward(self, x):
+            # x: (batch, station, windows, features)
+            B, S, W, F = x.shape
+            x = x.reshape(B * S, W * F)
+
+            x = self.head(self.net(x)).view(B, S)
+
+    # class MLP(torch.nn.Module):
+    #     def __init__(self, n_input, n_hidden: list[int], n_output):
+    #         super().__init__()
+
+    #         layers = []
+    #         n = n_input
+
+    #         for h in n_hidden:
+    #             layers += [torch.nn.Linear(n, h), torch.nn.ReLU()]
+    #             n = h
+
+    #         layers.append(torch.nn.Linear(n, n_output))
+
+    #         self.net = torch.nn.Sequential(*layers)
+
+    #     def forward(self, x):
+    #         y = self.net(x)
+
+    #         return y
 
 
 @app.cell
@@ -708,140 +759,72 @@ def _(
     RootMeanSquaredError,
     create_supervised_evaluator,
     create_supervised_trainer,
-    np,
     torch,
 ):
-    class MLP(torch.nn.Module):
-        def __init__(self, n_input, n_hidden: list[int], n_output):
-            super().__init__()
-
-            layers = []
-            n = n_input
-
-            for h in n_hidden:
-                layers += [torch.nn.Linear(n, h), torch.nn.ReLU()]
-                n = h
-
-            layers.append(torch.nn.Linear(n, n_output))
-
-            self.net = torch.nn.Sequential(*layers)
-
-        def forward(self, x):
-            y = self.net(x)
-
-            return y
-
     def train_nn(
-        model,
-        train_loader,
-        val_loader,
-        prepare_batch,
-        output_transform,
-        criterion,
-        optimizer,
-        max_epochs,
-        log_interval,
-        device,
-        verbose,
+        model, train_loader, val_loader, epochs, lr, weight_decay, loss_fn, device
     ):
         model = model.to(device)
-        trainer = create_supervised_trainer(
-            model,
-            optimizer,
-            criterion,
-            device=device,
-            prepare_batch=prepare_batch,
-            # output_transform=output_transform,
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=lr, weight_decay=weight_decay
         )
 
-        metrics = {"loss": Loss(criterion), "rmse": RootMeanSquaredError()}
+        trainer = create_supervised_trainer(model, optimizer, loss_fn, device=device)
 
         train_evaluator = create_supervised_evaluator(
             model,
-            metrics=metrics,
+            metrics={"loss": Loss(loss_fn), "rmse": RootMeanSquaredError()},
             device=device,
-            prepare_batch=prepare_batch,
-            # output_transform=output_transform,
         )
         val_evaluator = create_supervised_evaluator(
             model,
-            metrics=metrics,
+            metrics={"loss": Loss(loss_fn), "rmse": RootMeanSquaredError()},
             device=device,
-            prepare_batch=prepare_batch,
-            # output_transform=output_transform,
         )
-
-        history = []
-
-        @trainer.on(Events.ITERATION_COMPLETED(every=log_interval))
-        def log_training_loss(engine):
-            if verbose:
-                print(
-                    f"Epoch[{engine.state.epoch}], Iter[{engine.state.iteration}] Loss: {engine.state.output:.4f}"
-                )
 
         @trainer.on(Events.EPOCH_COMPLETED)
         def log_results(trainer):
             train_evaluator.run(train_loader)
             val_evaluator.run(val_loader)
-            tm, vm = train_evaluator.state.metrics, val_evaluator.state.metrics
-            history.append((trainer.state.epoch, tm["loss"], vm["loss"], vm["rmse"]))
-            if verbose:
-                print(
-                    f"Epoch[{trainer.state.epoch}] train loss {tm['loss']:.4f} | "
-                    f"val loss {vm['loss']:.4f} val rmse {vm['rmse']:.4f}"
-                )
+            tm = train_evaluator.state.metrics
+            vm = val_evaluator.state.metrics
+            print(
+                f"Epoch {trainer.state.epoch:3d}  "
+                f"train_loss {tm['loss']:.4f}  train_rmse {tm['rmse']:.4f}  |  "
+                f"val_loss {vm['loss']:.4f}  val_rmse {vm['rmse']:.4f}"
+            )
 
-        trainer.run(train_loader, max_epochs=max_epochs)
+        trainer.run(train_loader, max_epochs=epochs)
 
-        return model, history
+        return model
 
     @torch.no_grad()
-    def run_inference_nn(model, loader, device):
-        model = model.to(device)
+    def predict(model, loader, device):
         model.eval()
+        y_trues, y_preds = [], []
 
-        y_true, y_pred = [], []
         for x, y in loader:
-            y_pred.append(model(x.to(device)).cpu().numpy())
-            y_true.append(y.cpu().numpy())
+            x = x.to(device)
+            pred = model(x)
+            y_trues.append(y.cpu())
+            y_preds.append(pred.cpu())
 
-        return np.concatenate(y_true), np.concatenate(y_pred)
+        y_true = torch.cat(y_trues, dim=0)
+        y_pred = torch.cat(y_preds, dim=0)
 
-    return MLP, train_nn
+        return y_true.numpy(), y_pred.numpy()
 
-
-@app.cell(hide_code=True)
-def _(mo):
-    mo.md(r"""
-    #### per-station
-    """)
+    return predict, train_nn
 
 
 @app.cell
-def _():
-    # x_train, y_train = arr_from_dataset(dataset=train_dataset)
-    return
-
-
-@app.cell
-def _():
-    # x_train.shape, y_train.shape
-    return
-
-
-@app.cell
-def _():
-    # x_train[0, ...].shape, y_train[0, ...].shape
-    return
-
-
-@app.cell
-def _(arr_from_dataset, data, torch, train_nn):
-    def model_nn_mlp_per_station(
-        train_dataset,
-        val_dataset,
-        test_dataset,
+def _(Result, asdict, make_loader_from_arr, predict, sk, torch, train_nn):
+    def model_nn_shared_station(
+        train_arr_scaled,
+        val_arr_scaled,
+        test_arr_scaled,
+        history_hours,
+        forecast_hours,
         input_features,
         output_feature,
         feature_to_idx,
@@ -849,109 +832,103 @@ def _(arr_from_dataset, data, torch, train_nn):
         model_name,
         model_fn,
         batch_size,
-        device,
         epochs,
         lr,
-        log_interval,
         seed,
+        device,
     ):
-        x_train, y_train = arr_from_dataset(dataset=train_dataset)
-        x_val, y_val = arr_from_dataset(dataset=val_dataset)
-        x_test, y_test = arr_from_dataset(dataset=test_dataset)
+        input_feature_idx = [feature_to_idx[f] for f in input_features]
+        output_feature_idx = feature_to_idx[output_feature]
+        std = scaler.std_[output_feature_idx]
 
-        in_idx = [feature_to_idx[f] for f in input_features]
-        out_idx = feature_to_idx[output_feature]
-        std = scaler.std_[out_idx]
+        train_loader = make_loader_from_arr(
+            arr=train_arr_scaled,
+            history_hours=history_hours,
+            forecast_hours=forecast_hours,
+            input_feature_idx=input_feature_idx,
+            output_feature_idx=output_feature_idx,
+            batch_size=batch_size,
+            shuffle=True,
+            seed=seed,
+        )
+        val_loader = make_loader_from_arr(
+            arr=val_arr_scaled,
+            history_hours=history_hours,
+            forecast_hours=forecast_hours,
+            input_feature_idx=input_feature_idx,
+            output_feature_idx=output_feature_idx,
+            batch_size=batch_size,
+            shuffle=False,
+            seed=seed,
+        )
+        test_loader = make_loader_from_arr(
+            arr=test_arr_scaled,
+            history_hours=history_hours,
+            forecast_hours=forecast_hours,
+            input_feature_idx=input_feature_idx,
+            output_feature_idx=output_feature_idx,
+            batch_size=batch_size,
+            shuffle=False,
+            seed=seed,
+        )
 
-        # pick required input features
-        x_train = x_train[..., in_idx]
-        x_val = x_val[..., in_idx]
-        x_test = x_test[..., in_idx]
+        model = train_nn(
+            model_fn(),
+            train_loader,
+            val_loader,
+            epochs=epochs,
+            lr=lr,
+            weight_decay=1e-4,
+            loss_fn=torch.nn.MSELoss(),
+            device=device,
+        )
 
-        def _make_loader(xa, ya, shuffle):
-            # [samples, history, features]
-            xt = torch.from_numpy(xa).contiguous()
-            # [samples]
-            yt = torch.from_numpy(ya).contiguous()
+        y_train, y_train_pred = predict(model, train_loader, device)
+        y_val, y_val_pred = predict(model, val_loader, device)
+        y_test, y_test_pred = predict(model, test_loader, device)
 
-            return torch.utils.data.DataLoader(
-                torch.utils.data.TensorDataset(xt, yt),
-                batch_size=batch_size,
-                shuffle=shuffle,
+        train_rmse = sk.metrics.root_mean_squared_error(y_train, y_train_pred) * std
+        val_rmse = sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std
+        test_rmse = sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std
+
+        return asdict(
+            Result(
+                model=model_name,
+                model_type="shared_station",
+                input_features=",".join(input_features),
+                output_feature=output_feature,
+                train_rmse=train_rmse,
+                val_rmse=val_rmse,
+                test_rmse=test_rmse,
             )
+        )
 
-        def prepare_batch(batch, device=None, non_blocking=False):
-            # x: [batch, history * features]
-            # y: [batch]
-            x, y = batch
-
-            # [batch, history * features]
-            x = x.to(device, non_blocking=non_blocking).flatten(start_dim=1)
-
-            # [batch, 1]
-            y = y.to(device, non_blocking=non_blocking).unsqueeze(-1)
-
-            return x, y
-
-        # def output_transform(x, y, y_pred, loss=None):
-        #     return y_pred.squeeze(-1), y.squeeze(-1)
-
-        y_train_pred, y_val_pred, y_test_pred = [], [], []
-
-        for s in data.station_to_idx.values():
-            torch.manual_seed(seed)
-
-            model = model_fn()
-
-            model, _ = train_nn(
-                model=model,
-                train_loader=_make_loader(x_train[s], y_train[s], shuffle=True),
-                val_loader=_make_loader(x_val[s], y_val[s], shuffle=False),
-                prepare_batch=prepare_batch,
-                output_transform=None,
-                criterion=torch.nn.MSELoss(),
-                optimizer=torch.optim.Adam(model.parameters(), lr=lr),
-                max_epochs=epochs,
-                log_interval=log_interval,
-                device=device,
-                verbose=False,
-            )
-
-    return (model_nn_mlp_per_station,)
+    return
 
 
-@app.cell
-def _(
-    MLP,
-    cfg,
-    data,
-    model_nn_mlp_per_station,
-    scaler,
-    test_dataset,
-    train_dataset,
-    val_dataset,
-):
-    model_nn_mlp_per_station(
-        train_dataset=train_dataset,
-        val_dataset=val_dataset,
-        test_dataset=test_dataset,
+app._unparsable_cell(
+    r"""
+    model_nn_shared_station(
+        train_arr_scaled=train_arr_scaled,
+        val_arr_scaled=val_arr_scaled,
+        test_arr_scaled=test_arr_scaled,
+        history_hours=cfg.history_hours,
+        forecast_hours=cfg.forecast_hours,
         input_features=data.features,
         output_feature=cfg.output_feature,
         feature_to_idx=data.feature_to_idx,
         scaler=scaler,
         model_name="mlp",
-        model_fn=lambda: MLP(
-            n_input=cfg.history_hours * len(data.features),
-            n_hidden=[128, 64],
-            n_output=1,
-        ),
-        batch_size=cfg.batch_size,
-        device=cfg.device,
-        epochs=30,
+        model_fn=lambda: TempMLP(),
+        batch_size=256,
+        epochs=5,
         lr=1e-3,
-        log_interval=10,
         seed=cfg.seed,
-    )
+        device=cfg.device,
+
+    """,
+    name="_",
+)
 
 
 @app.cell(hide_code=True)
@@ -959,6 +936,11 @@ def _(mo):
     mo.md(r"""
     #### shared across stations
     """)
+
+
+@app.cell
+def _():
+    return
 
 
 @app.cell(hide_code=True)
@@ -1077,7 +1059,7 @@ def _(
             scaler=scaler,
             model_name="hist_gradientboost",
             model_fn=lambda: sk.ensemble.HistGradientBoostingRegressor(
-                max_iter=100, early_stopping=True
+                max_iter=500, early_stopping=True, max_leaf_nodes=127
             ),
         ),
     ]
