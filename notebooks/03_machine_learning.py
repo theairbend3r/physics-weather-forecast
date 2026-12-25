@@ -15,6 +15,8 @@ def _(mo):
 def _():
     import marimo as mo
 
+    import os
+    import random
     import datetime
     import functools
     from pathlib import Path
@@ -56,16 +58,25 @@ def _():
         field,
         mo,
         np,
+        os,
         pl,
         plt,
         pwf,
+        random,
         sk,
         torch,
     )
 
 
 @app.cell
-def _(Path, dataclass, datetime, field, torch):
+def _(Path, dataclass, datetime, field, np, os, random, torch):
+    def seed_everything(seed: int):
+        os.environ["PYTHONHASHSEED"] = str(seed)
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+
     @dataclass(frozen=True)
     class Config:
         # experiment
@@ -101,7 +112,7 @@ def _(Path, dataclass, datetime, field, torch):
         forecast_hours: int = 3
 
     cfg = Config()
-    return (cfg,)
+    return cfg, seed_everything
 
 
 @app.cell(hide_code=True)
@@ -234,7 +245,7 @@ def _(cfg, data, pwf):
         test_arr_scaled=test_arr_scaled,
         feature_to_idx=data.feature_to_idx,
     )
-    return scaler, train_arr_scaled
+    return scaler, test_arr_scaled, train_arr_scaled, val_arr_scaled
 
 
 @app.cell(hide_code=True)
@@ -245,61 +256,56 @@ def _(mo):
 
 
 @app.cell
-def _(train_arr_scaled):
-    train_arr_scaled.shape
-
-
-@app.cell
-def _(torch):
-    class Dataset(torch.utils.data.Dataset):
+def _(np, torch):
+    class WindowDataset(torch.utils.data.Dataset):
         def __init__(
-            self, arr, history_len, forecast_len, input_feature_idx, output_feature_idx
+            self,
+            arr,
+            history_len,
+            forecast_len,
+            input_feature_idx,
+            output_feature_idx,
+            all_stations_per_batch: bool,
         ):
 
-            self.x = torch.from_numpy(arr)
+            self.x = torch.from_numpy(np.ascontiguousarray(arr)).float()
 
             self.history_len = history_len
             self.forecast_len = forecast_len
             self.input_feature_idx = input_feature_idx
             self.output_feature_idx = output_feature_idx
+            self.all_stations_per_batch = all_stations_per_batch
 
-            self.n = self.x.shape[1] - self.history_len - self.forecast_len + 1
+            self.n_windows = self.x.shape[1] - self.history_len - self.forecast_len + 1
+            self.n_stations = self.x.shape[0]
+
+            if self.all_stations_per_batch:
+                self.n = self.n_windows
+            else:
+                self.n = self.n_stations * self.n_windows
 
         def __len__(self):
             return self.n
 
         def __getitem__(self, idx):
-            t_start = idx
-            t_end = t_start + self.history_len + self.forecast_len
-
-            row = self.x[:, t_start:t_end, :]
-
-            x = row[:, : self.history_len, self.input_feature_idx]
-            y = row[:, -1, self.output_feature_idx]
+            if self.all_stations_per_batch:
+                t = idx
+                x = self.x[:, t : t + self.history_len, self.input_feature_idx]
+                y = self.x[
+                    :,
+                    t + self.history_len + self.forecast_len - 1,
+                    self.output_feature_idx,
+                ]
+            else:
+                s, t = divmod(idx, self.n_windows)
+                x = self.x[s, t : t + self.history_len, self.input_feature_idx]
+                y = self.x[
+                    s,
+                    t + self.history_len + self.forecast_len - 1,
+                    self.output_feature_idx,
+                ]
 
             return x, y
-
-    return (Dataset,)
-
-
-@app.cell(hide_code=True)
-def _(mo):
-    mo.md(r"""
-    ## Modelling
-    """)
-
-
-@app.cell(hide_code=True)
-def _(Literal, dataclass, np, torch):
-    @dataclass(frozen=True)
-    class Result:
-        model: str
-        model_type: Literal["shared_station", "per_station"]
-        input_features: str | None
-        output_feature: str
-        train_rmse: float | None
-        val_rmse: float
-        test_rmse: float
 
     def arr_from_dataset(dataset):
         x_arr, y_arr = [], []
@@ -319,7 +325,29 @@ def _(Literal, dataclass, np, torch):
 
         return x_arr, y_arr
 
-    return Result, arr_from_dataset
+    return WindowDataset, arr_from_dataset
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## Modelling
+    """)
+
+
+@app.cell(hide_code=True)
+def _(Literal, dataclass):
+    @dataclass(frozen=True)
+    class Result:
+        model: str
+        model_type: Literal["shared_station", "per_station"]
+        input_features: str | None
+        output_feature: str
+        train_rmse: float | None
+        val_rmse: float
+        test_rmse: float
+
+    return (Result,)
 
 
 @app.cell(hide_code=True)
@@ -437,65 +465,154 @@ def _(mo):
 
 
 @app.cell(hide_code=True)
-def _(Result, asdict, pl):
-    def model_persistence_per_station(df, splits, forecast_hours, output_feature):
-        train_df = df.filter(
-            pl.col("datetime").is_between(*splits["train"], closed="left")
-        ).select(["station_id", "datetime", output_feature])
-        val_df = df.filter(pl.col("datetime").is_between(*splits["val"], closed="left"))
-        test_df = df.filter(
-            pl.col("datetime").is_between(*splits["test"], closed="left")
-        )
+def _():
+    # def model_persistence_per_station(
+    #     df, splits, forecast_hours, output_feature
+    # ):
+    #     train_df = df.filter(
+    #         pl.col("datetime").is_between(
+    #             *splits["train"],
+    #             closed="left",
+    #         )
+    #     ).select(["station_id", "datetime", output_feature])
 
-        train_error_df = (
-            train_df.sort("station_id", "datetime")
-            .select(["station_id", "datetime", output_feature])
-            .with_columns(
-                true_future_output=pl.col(output_feature)
-                .shift(-forecast_hours)
-                .over("station_id")
+    #     val_df = df.filter(
+    #         pl.col("datetime").is_between(
+    #             *splits["val"],
+    #             closed="left",
+    #         )
+    #     )
+
+    #     test_df = df.filter(
+    #         pl.col("datetime").is_between(
+    #             *splits["test"],
+    #             closed="left",
+    #         )
+    #     )
+
+    #     train_error_df = (
+    #         train_df.sort("station_id", "datetime")
+    #         .select(["station_id", "datetime", output_feature])
+    #         .with_columns(
+    #             true_future_output=pl.col(output_feature)
+    #             .shift(-forecast_hours)
+    #             .over("station_id")
+    #         )
+    #         .drop_nulls("true_future_output")
+    #         .with_columns(
+    #             error=pl.col(output_feature) - pl.col("true_future_output")
+    #         )
+    #     )
+
+    #     val_error_df = (
+    #         val_df.sort("station_id", "datetime")
+    #         .select(["station_id", "datetime", output_feature])
+    #         .with_columns(
+    #             true_future_output=pl.col(output_feature)
+    #             .shift(-forecast_hours)
+    #             .over("station_id")
+    #         )
+    #         .drop_nulls("true_future_output")
+    #         .with_columns(
+    #             error=pl.col(output_feature) - pl.col("true_future_output")
+    #         )
+    #     )
+
+    #     test_error_df = (
+    #         test_df.sort("station_id", "datetime")
+    #         .select(["station_id", "datetime", output_feature])
+    #         .with_columns(
+    #             true_future_output=pl.col(output_feature)
+    #             .shift(-forecast_hours)
+    #             .over("station_id")
+    #         )
+    #         .drop_nulls("true_future_output")
+    #         .with_columns(
+    #             error=pl.col(output_feature) - pl.col("true_future_output")
+    #         )
+    #     )
+
+    #     train_rmse = (train_error_df["error"] ** 2).mean() ** 0.5
+    #     val_rmse = (val_error_df["error"] ** 2).mean() ** 0.5
+    #     test_rmse = (test_error_df["error"] ** 2).mean() ** 0.5
+
+    #     return asdict(
+    #         Result(
+    #             model="persistence",
+    #             model_type="per_station",
+    #             input_features=output_feature,
+    #             output_feature=output_feature,
+    #             train_rmse=train_rmse,
+    #             val_rmse=val_rmse,
+    #             test_rmse=test_rmse,
+    #         )
+    #     )
+    return
+
+
+@app.cell
+def _(Result, asdict, make_loader_from_arr, predict, sk, torch):
+    class Persistence(torch.nn.Module):
+        def __init__(self, output_feature_idx):
+            super().__init__()
+            self.output_feature_idx = output_feature_idx
+
+        def forward(self, x):
+            # x: (B, W, F)
+            # y: last observed hour of the window
+            y = x[:, -1, self.output_feature_idx]
+
+            return y
+
+    def model_persistence_per_station(
+        train_arr_scaled,
+        val_arr_scaled,
+        test_arr_scaled,
+        history_hours,
+        forecast_hours,
+        input_features,
+        output_feature,
+        feature_to_idx,
+        scaler,
+        batch_size,
+        seed,
+        device,
+    ):
+        input_feature_idx = [feature_to_idx[f] for f in input_features]
+        output_feature_idx = feature_to_idx[output_feature]
+        std = scaler.std_[output_feature_idx]
+
+        rmses = {}
+        for name, arr in [
+            ("train", train_arr_scaled),
+            ("val", val_arr_scaled),
+            ("test", test_arr_scaled),
+        ]:
+            loader = make_loader_from_arr(
+                arr=arr,
+                history_hours=history_hours,
+                forecast_hours=forecast_hours,
+                input_feature_idx=input_feature_idx,
+                output_feature_idx=output_feature_idx,
+                all_stations_per_batch=False,
+                batch_size=batch_size,
+                shuffle=False,
+                seed=seed,
             )
-            .drop_nulls("true_future_output")
-            .with_columns(error=pl.col(output_feature) - pl.col("true_future_output"))
-        )
 
-        val_error_df = (
-            val_df.sort("station_id", "datetime")
-            .select(["station_id", "datetime", output_feature])
-            .with_columns(
-                true_future_output=pl.col(output_feature)
-                .shift(-forecast_hours)
-                .over("station_id")
+            model = Persistence(output_feature_idx).to(device)
+            y_true, y_pred = predict(model, loader, device)
+            rmses[f"{name}_rmse"] = float(
+                sk.metrics.root_mean_squared_error(y_true, y_pred) * std
             )
-            .drop_nulls("true_future_output")
-            .with_columns(error=pl.col(output_feature) - pl.col("true_future_output"))
-        )
-
-        test_error_df = (
-            test_df.sort("station_id", "datetime")
-            .select(["station_id", "datetime", output_feature])
-            .with_columns(
-                true_future_output=pl.col(output_feature)
-                .shift(-forecast_hours)
-                .over("station_id")
-            )
-            .drop_nulls("true_future_output")
-            .with_columns(error=pl.col(output_feature) - pl.col("true_future_output"))
-        )
-
-        train_rmse = (train_error_df["error"] ** 2).mean() ** 0.5
-        val_rmse = (val_error_df["error"] ** 2).mean() ** 0.5
-        test_rmse = (test_error_df["error"] ** 2).mean() ** 0.5
 
         return asdict(
             Result(
                 model="persistence",
                 model_type="per_station",
-                input_features=output_feature,
+                input_features=",".join(input_features),
                 output_feature=output_feature,
-                train_rmse=train_rmse,
-                val_rmse=val_rmse,
-                test_rmse=test_rmse,
+                **rmses,
             )
         )
 
@@ -517,11 +634,126 @@ def _(mo):
 
 
 @app.cell(hide_code=True)
-def _(Result, arr_from_dataset, asdict, data, np, sk):
+def _():
+    # def model_ml_per_station(
+    #     train_dataset,
+    #     val_dataset,
+    #     test_dataset,
+    #     input_features,
+    #     output_feature,
+    #     feature_to_idx,
+    #     scaler,
+    #     model_name,
+    #     model_fn,
+    # ):
+    #     x_train, y_train = arr_from_dataset(dataset=train_dataset)
+    #     x_val, y_val = arr_from_dataset(dataset=val_dataset)
+    #     x_test, y_test = arr_from_dataset(dataset=test_dataset)
+
+    #     in_idx = [feature_to_idx[f] for f in input_features]
+    #     out_idx = feature_to_idx[output_feature]
+    #     std = scaler.std_[out_idx]
+
+    #     x_train = x_train[..., in_idx]
+    #     x_val = x_val[..., in_idx]
+    #     x_test = x_test[..., in_idx]
+
+    #     y_train_pred, y_val_pred, y_test_pred = [], [], []
+    #     for s in data.station_to_idx.values():
+    #         model = model_fn()
+
+    #         xtr = x_train[s, ...]
+    #         xvl = x_val[s, ...]
+    #         xte = x_test[s, ...]
+
+    #         xtr = xtr.reshape(xtr.shape[0], -1)
+    #         xvl = xvl.reshape(xvl.shape[0], -1)
+    #         xte = xte.reshape(xte.shape[0], -1)
+
+    #         model.fit(xtr, y_train[s, ...])
+
+    #         y_train_pred.append(model.predict(xtr))
+    #         y_val_pred.append(model.predict(xvl))
+    #         y_test_pred.append(model.predict(xte))
+
+    #     y_train_pred = np.concatenate(y_train_pred)
+    #     y_val_pred = np.concatenate(y_val_pred)
+    #     y_test_pred = np.concatenate(y_test_pred)
+
+    #     train_rmse = (
+    #         sk.metrics.root_mean_squared_error(y_train.flatten(), y_train_pred) * std
+    #     )
+    #     val_rmse = sk.metrics.root_mean_squared_error(y_val.flatten(), y_val_pred) * std
+    #     test_rmse = (
+    #         sk.metrics.root_mean_squared_error(y_test.flatten(), y_test_pred) * std
+    #     )
+
+    #     return asdict(
+    #         Result(
+    #             model=model_name,
+    #             model_type="per_station",
+    #             input_features=",".join(input_features),
+    #             output_feature=output_feature,
+    #             train_rmse=train_rmse,
+    #             val_rmse=val_rmse,
+    #             test_rmse=test_rmse,
+    #         )
+    #     )
+    return
+
+
+@app.cell
+def _():
+    # input_features = [
+    #     "temp_c",
+    #     "dewpoint_c",
+    #     "wind_u_ms",
+    #     "wind_v_ms",
+    #     "radiation_wm2",
+    #     "precip_log1p",
+    #     "hour_sin",
+    #     "hour_cos",
+    #     "day_sin",
+    #     "day_cos",
+    # ]
+    # input_feature_idx = [data.feature_to_idx[f] for f in input_features]
+    # output_feature_idx = data.feature_to_idx[cfg.output_feature]
+
+    # dataset = WindowDataset(
+    #     arr=train_arr_scaled,
+    #     history_len=cfg.history_hours,
+    #     forecast_len=cfg.forecast_hours,
+    #     input_feature_idx=input_feature_idx,
+    #     output_feature_idx=output_feature_idx,
+    #     all_stations_per_batch=True,
+    # )
+
+    # x_train, y_train = arr_from_dataset(dataset)
+    # x_train.shape, y_train.shape
+    return
+
+
+@app.cell
+def _(
+    Result,
+    WindowDataset,
+    arr_from_dataset,
+    asdict,
+    cfg,
+    data,
+    np,
+    scaler,
+    sk,
+    test_arr_scaled,
+    train_arr_scaled,
+    val_arr_scaled,
+):
     def model_ml_per_station(
-        train_dataset,
-        val_dataset,
-        test_dataset,
+        train_arr_scaled,
+        val_arr_scaled,
+        test_arr_scaled,
+        history_hours,
+        forecast_hours,
         input_features,
         output_feature,
         feature_to_idx,
@@ -529,20 +761,44 @@ def _(Result, arr_from_dataset, asdict, data, np, sk):
         model_name,
         model_fn,
     ):
+
+        input_feature_idx = [feature_to_idx[f] for f in input_features]
+        output_feature_idx = feature_to_idx[output_feature]
+        std = scaler.std_[output_feature_idx]
+
+        train_dataset = WindowDataset(
+            arr=train_arr_scaled,
+            history_len=history_hours,
+            forecast_len=forecast_hours,
+            input_feature_idx=input_feature_idx,
+            output_feature_idx=output_feature_idx,
+            all_stations_per_batch=True,
+        )
+
+        val_dataset = WindowDataset(
+            arr=val_arr_scaled,
+            history_len=history_hours,
+            forecast_len=forecast_hours,
+            input_feature_idx=input_feature_idx,
+            output_feature_idx=output_feature_idx,
+            all_stations_per_batch=True,
+        )
+
+        test_dataset = WindowDataset(
+            arr=test_arr_scaled,
+            history_len=history_hours,
+            forecast_len=forecast_hours,
+            input_feature_idx=input_feature_idx,
+            output_feature_idx=output_feature_idx,
+            all_stations_per_batch=True,
+        )
+
         x_train, y_train = arr_from_dataset(dataset=train_dataset)
         x_val, y_val = arr_from_dataset(dataset=val_dataset)
         x_test, y_test = arr_from_dataset(dataset=test_dataset)
 
-        in_idx = [feature_to_idx[f] for f in input_features]
-        out_idx = feature_to_idx[output_feature]
-        std = scaler.std_[out_idx]
-
-        x_train = x_train[..., in_idx]
-        x_val = x_val[..., in_idx]
-        x_test = x_test[..., in_idx]
-
         y_train_pred, y_val_pred, y_test_pred = [], [], []
-        for s in data.station_to_idx.values():
+        for s in range(train_arr_scaled.shape[0]):
             model = model_fn()
 
             xtr = x_train[s, ...]
@@ -583,7 +839,57 @@ def _(Result, arr_from_dataset, asdict, data, np, sk):
             )
         )
 
+    model_ml_per_station(
+        train_arr_scaled=train_arr_scaled,
+        val_arr_scaled=val_arr_scaled,
+        test_arr_scaled=test_arr_scaled,
+        history_hours=cfg.history_hours,
+        forecast_hours=cfg.forecast_hours,
+        input_features=["temp_c"],
+        output_feature=cfg.output_feature,
+        feature_to_idx=data.feature_to_idx,
+        scaler=scaler,
+        model_name="linear_regression",
+        model_fn=lambda: sk.linear_model.LinearRegression(),
+    )
     return (model_ml_per_station,)
+
+
+@app.cell
+def _(
+    cfg,
+    data,
+    model_ml_per_station,
+    scaler,
+    sk,
+    test_arr_scaled,
+    train_arr_scaled,
+    val_arr_scaled,
+):
+    model_ml_per_station(
+        train_arr_scaled=train_arr_scaled,
+        val_arr_scaled=val_arr_scaled,
+        test_arr_scaled=test_arr_scaled,
+        history_hours=cfg.history_hours,
+        forecast_hours=cfg.forecast_hours,
+        input_features=[
+            "temp_c",
+            "dewpoint_c",
+            "wind_u_ms",
+            "wind_v_ms",
+            "radiation_wm2",
+            "precip_log1p",
+            "hour_sin",
+            "hour_cos",
+            "day_sin",
+            "day_cos",
+        ],
+        output_feature=cfg.output_feature,
+        feature_to_idx=data.feature_to_idx,
+        scaler=scaler,
+        model_name="linear_regression",
+        model_fn=lambda: sk.linear_model.LinearRegression(),
+    )
 
 
 @app.cell(hide_code=True)
@@ -652,24 +958,26 @@ def _(mo):
     """)
 
 
-@app.cell
-def _(Dataset, torch):
+@app.cell(hide_code=True)
+def _(WindowDataset, torch):
     def make_loader_from_arr(
         arr,
         history_hours,
         forecast_hours,
         input_feature_idx,
         output_feature_idx,
+        all_stations_per_batch,
         batch_size,
         shuffle,
         seed,
     ):
-        ds = Dataset(
+        ds = WindowDataset(
             arr=arr,
             history_len=history_hours,
             forecast_len=forecast_hours,
             input_feature_idx=input_feature_idx,
             output_feature_idx=output_feature_idx,
+            all_stations_per_batch=all_stations_per_batch,
         )
 
         return torch.utils.data.DataLoader(
@@ -682,89 +990,63 @@ def _(Dataset, torch):
     return (make_loader_from_arr,)
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(torch):
-    class TempMLP(torch.nn.Module):
-        def __init__(self, window=6, n_features=13, hidden=(256, 128)):
-            super().__init__()
-            layers, d_in = [], window * n_features
-
-            for h in hidden:
-                layers += [
-                    torch.nn.Linear(d_in, h),
-                    torch.nn.LayerNorm(h),
-                    torch.nn.GELU(),
-                    torch.nn.Dropout(0.1),
-                ]
-                d_in = h
-
-            self.net = torch.nn.Sequential(*layers)
-            self.head = torch.nn.Linear(d_in, 1)  # 1-step ahead
-
-        def forward(self, x):  # x: (B, S, W, F)
-            B, S, W, F = x.shape
-            z = x.reshape(B * S, W * F)  # flatten time + features
-
-            return self.head(self.net(z)).view(B, S)  # (B, S)
-
     class MLP(torch.nn.Module):
-        def __init__(self, n_input, n_hidden, n_output):
+        def __init__(self, n_input, n_hidden: list[int], n_output):
             super().__init__()
-            layers, d_in = [], n_input
+
+            layers = []
+            n = n_input
 
             for h in n_hidden:
                 layers += [
-                    torch.nn.Linear(d_in, h),
+                    torch.nn.Linear(n, h),
                     torch.nn.LayerNorm(h),
                     torch.nn.GELU(),
                     torch.nn.Dropout(0.1),
                 ]
-                d_in = h
+                n = h
 
             self.net = torch.nn.Sequential(*layers)
-            self.head = torch.nn.Linear(d_in, n_output)
+            self.head = torch.nn.Linear(h, n_output)
 
         def forward(self, x):
-            # x: (batch, station, windows, features)
-            B, S, W, F = x.shape
-            x = x.reshape(B * S, W * F)
+            B, W, F = x.shape
+            x = x.reshape(B, -1)
+            h = self.net(x)
+            y = self.head(h)
+            y = y.squeeze(-1)  # from [B,1] to [B,] for loss_fn
 
-            x = self.head(self.net(x)).view(B, S)
+            return y
 
-    # class MLP(torch.nn.Module):
-    #     def __init__(self, n_input, n_hidden: list[int], n_output):
-    #         super().__init__()
-
-    #         layers = []
-    #         n = n_input
-
-    #         for h in n_hidden:
-    #             layers += [torch.nn.Linear(n, h), torch.nn.ReLU()]
-    #             n = h
-
-    #         layers.append(torch.nn.Linear(n, n_output))
-
-    #         self.net = torch.nn.Sequential(*layers)
-
-    #     def forward(self, x):
-    #         y = self.net(x)
-
-    #         return y
+    return (MLP,)
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(
     Events,
     Loss,
     RootMeanSquaredError,
     create_supervised_evaluator,
     create_supervised_trainer,
+    seed_everything,
     torch,
 ):
     def train_nn(
-        model, train_loader, val_loader, epochs, lr, weight_decay, loss_fn, device
+        model_fn,
+        train_loader,
+        val_loader,
+        epochs,
+        lr,
+        weight_decay,
+        loss_fn,
+        device,
+        seed,
     ):
-        model = model.to(device)
+        seed_everything(seed)
+
+        model = model_fn().to(device)
         optimizer = torch.optim.AdamW(
             model.parameters(), lr=lr, weight_decay=weight_decay
         )
@@ -827,6 +1109,7 @@ def _(Result, asdict, make_loader_from_arr, predict, sk, torch, train_nn):
         forecast_hours,
         input_features,
         output_feature,
+        all_stations_per_batch,
         feature_to_idx,
         scaler,
         model_name,
@@ -847,6 +1130,7 @@ def _(Result, asdict, make_loader_from_arr, predict, sk, torch, train_nn):
             forecast_hours=forecast_hours,
             input_feature_idx=input_feature_idx,
             output_feature_idx=output_feature_idx,
+            all_stations_per_batch=all_stations_per_batch,
             batch_size=batch_size,
             shuffle=True,
             seed=seed,
@@ -857,6 +1141,7 @@ def _(Result, asdict, make_loader_from_arr, predict, sk, torch, train_nn):
             forecast_hours=forecast_hours,
             input_feature_idx=input_feature_idx,
             output_feature_idx=output_feature_idx,
+            all_stations_per_batch=all_stations_per_batch,
             batch_size=batch_size,
             shuffle=False,
             seed=seed,
@@ -867,13 +1152,14 @@ def _(Result, asdict, make_loader_from_arr, predict, sk, torch, train_nn):
             forecast_hours=forecast_hours,
             input_feature_idx=input_feature_idx,
             output_feature_idx=output_feature_idx,
+            all_stations_per_batch=all_stations_per_batch,
             batch_size=batch_size,
             shuffle=False,
             seed=seed,
         )
 
         model = train_nn(
-            model_fn(),
+            model_fn,
             train_loader,
             val_loader,
             epochs=epochs,
@@ -881,6 +1167,7 @@ def _(Result, asdict, make_loader_from_arr, predict, sk, torch, train_nn):
             weight_decay=1e-4,
             loss_fn=torch.nn.MSELoss(),
             device=device,
+            seed=seed,
         )
 
         y_train, y_train_pred = predict(model, train_loader, device)
@@ -903,11 +1190,20 @@ def _(Result, asdict, make_loader_from_arr, predict, sk, torch, train_nn):
             )
         )
 
-    return
+    return (model_nn_shared_station,)
 
 
-app._unparsable_cell(
-    r"""
+@app.cell
+def _(
+    MLP,
+    cfg,
+    data,
+    model_nn_shared_station,
+    scaler,
+    test_arr_scaled,
+    train_arr_scaled,
+    val_arr_scaled,
+):
     model_nn_shared_station(
         train_arr_scaled=train_arr_scaled,
         val_arr_scaled=val_arr_scaled,
@@ -916,19 +1212,21 @@ app._unparsable_cell(
         forecast_hours=cfg.forecast_hours,
         input_features=data.features,
         output_feature=cfg.output_feature,
+        all_stations_per_batch=False,
         feature_to_idx=data.feature_to_idx,
         scaler=scaler,
         model_name="mlp",
-        model_fn=lambda: TempMLP(),
-        batch_size=256,
+        model_fn=lambda: MLP(
+            n_input=cfg.history_hours * len(data.features),
+            n_hidden=[128, 32],
+            n_output=1,
+        ),
+        batch_size=512,
         epochs=5,
         lr=1e-3,
         seed=cfg.seed,
         device=cfg.device,
-
-    """,
-    name="_",
-)
+    )
 
 
 @app.cell(hide_code=True)
@@ -936,11 +1234,6 @@ def _(mo):
     mo.md(r"""
     #### shared across stations
     """)
-
-
-@app.cell
-def _():
-    return
 
 
 @app.cell(hide_code=True)
@@ -961,8 +1254,11 @@ def _(
     pl,
     scaler,
     sk,
+    test_arr_scaled,
     test_dataset,
+    train_arr_scaled,
     train_dataset,
+    val_arr_scaled,
     val_dataset,
 ):
     results = [
@@ -973,10 +1269,18 @@ def _(
             output_feature=cfg.output_feature,
         ),
         model_persistence_per_station(
-            df=data.weather_df,
-            splits=cfg.splits,
+            train_arr_scaled=train_arr_scaled,
+            val_arr_scaled=val_arr_scaled,
+            test_arr_scaled=test_arr_scaled,
+            history_hours=cfg.history_hours,
             forecast_hours=cfg.forecast_hours,
+            input_features=data.features,
             output_feature=cfg.output_feature,
+            feature_to_idx=data.feature_to_idx,
+            scaler=scaler,
+            batch_size=2048,
+            seed=cfg.seed,
+            device=cfg.device,
         ),
         model_ml_per_station(
             train_dataset=train_dataset,
@@ -1065,11 +1369,6 @@ def _(
     ]
 
     pl.from_dicts(results).with_columns(pl.col("input_features").str.split(by=","))
-
-
-@app.cell
-def _():
-    return
 
 
 @app.cell
