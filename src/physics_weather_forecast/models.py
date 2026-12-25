@@ -1,4 +1,3 @@
-from physics_weather_forecast.utils import seed_everything
 from dataclasses import asdict
 
 import numpy as np
@@ -11,6 +10,7 @@ from ignite.metrics import Loss, RootMeanSquaredError
 from ignite.engine import Events, create_supervised_trainer, create_supervised_evaluator
 
 
+from physics_weather_forecast.utils import seed_everything
 from physics_weather_forecast.results import Result
 from physics_weather_forecast.dataset import (
     make_loader_from_arr,
@@ -380,6 +380,27 @@ class MLP(torch.nn.Module):
         h = self.net(x)
         y = self.head(h)
         y = y.squeeze(-1)  # from [B,1] to [B,] for loss_fn
+
+        return y
+
+
+class GRU(torch.nn.Module):
+    def __init__(self, n_features, n_hidden=64, n_layers=1, n_output=1, dropout=0.1):
+        super().__init__()
+        self.gru = torch.nn.GRU(
+            input_size=n_features,
+            hidden_size=n_hidden,
+            num_layers=n_layers,
+            batch_first=True,
+            dropout=dropout if n_layers > 1 else 0.0,
+        )
+        self.head = torch.nn.Linear(n_hidden, n_output)
+
+    def forward(self, x):
+        # x: [B, W, F]
+        out, _ = self.gru(x)
+        y = self.head(out[:, -1])
+        y = y.squeeze(-1)  # last timestep of [B,]
 
         return y
 
