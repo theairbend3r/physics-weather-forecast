@@ -1,9 +1,9 @@
-import datetime
 from dataclasses import dataclass
 
-import torch
 import numpy as np
 import polars as pl
+
+import torch
 
 import physics_weather_forecast as pwf
 
@@ -157,3 +157,97 @@ def prepare_split_arr(df, splits, station_to_idx, feature_to_idx):
     )
 
     return train_arr, val_arr, test_arr
+
+
+class WindowDataset(torch.utils.data.Dataset):
+    def __init__(
+        self,
+        arr,
+        history_len,
+        forecast_len,
+        input_feature_idx,
+        output_feature_idx,
+        all_stations_per_batch: bool,
+    ):
+        x = torch.from_numpy(np.ascontiguousarray(arr)).float()
+
+        self.history_len = history_len
+        self.forecast_len = forecast_len
+        self.all_stations_per_batch = all_stations_per_batch
+
+        self.x_in = x[:, :, input_feature_idx]
+        self.x_out = x[:, :, output_feature_idx]
+
+        self.n_windows = self.x_in.shape[1] - history_len - forecast_len + 1
+        self.n_stations = self.x_in.shape[0]
+
+        if self.all_stations_per_batch:
+            self.n = self.n_windows
+        else:
+            self.n = self.n_stations * self.n_windows
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, index):
+        h, f = self.history_len, self.forecast_len
+        if self.all_stations_per_batch:
+            t = index
+            x = self.x_in[:, t : t + h]
+            y = self.x_out[:, t + h + f - 1]
+        else:
+            s, t = divmod(index, self.n_windows)
+            x = self.x_in[s, t : t + h]
+            y = self.x_out[s, t + h + f - 1]
+
+        return x, y
+
+
+def arr_from_dataset(dataset):
+    x_arr, y_arr = [], []
+    for i in range(len(dataset)):
+        x, y = dataset[i]
+        x_arr.append(x)
+        y_arr.append(y)
+
+    x_arr = torch.stack(x_arr)
+    y_arr = torch.stack(y_arr)
+
+    # (station, hours, history, features)
+    x_arr = np.moveaxis(x_arr.numpy(), 0, 1)
+
+    # (station, hours)
+    y_arr = np.moveaxis(y_arr.numpy(), 0, 1)
+
+    return x_arr, y_arr
+
+
+def make_loader_from_arr(
+    arr,
+    history_hours,
+    forecast_hours,
+    input_feature_idx,
+    output_feature_idx,
+    all_stations_per_batch,
+    batch_size,
+    shuffle,
+    seed,
+):
+    ds = WindowDataset(
+        arr=arr,
+        history_len=history_hours,
+        forecast_len=forecast_hours,
+        input_feature_idx=input_feature_idx,
+        output_feature_idx=output_feature_idx,
+        all_stations_per_batch=all_stations_per_batch,
+    )
+
+    return torch.utils.data.DataLoader(
+        dataset=ds,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        generator=torch.Generator().manual_seed(seed) if shuffle else None,
+        num_workers=4,
+        pin_memory=True,
+        persistent_workers=True,
+    )
