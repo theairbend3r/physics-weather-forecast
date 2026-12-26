@@ -25,6 +25,7 @@ def _():
     import matplotlib.pyplot as plt
 
     import torch
+    import torch.nn.functional as F
     import ignite
     import torch_geometric
 
@@ -37,7 +38,7 @@ def _():
     import physics_weather_forecast as pwf
 
     SEED = 99
-    return SEED, datetime, ignite, mo, np, pl, pwf, torch, torch_geometric
+    return F, SEED, datetime, ignite, mo, np, pl, pwf, torch, torch_geometric
 
 
 @app.cell(hide_code=True)
@@ -160,7 +161,7 @@ def _(datetime, feature_to_idx, pwf, weather_df):
 
 @app.cell
 def _(datetime, feature_to_idx, pwf, station_to_idx, weather_df):
-    df_splits = pwf.dataset.split_into_trainvaltest(
+    df_splits = pwf.dataset._split_into_trainvaltest(
         df=weather_df,
         splits={
             "train": (
@@ -178,17 +179,17 @@ def _(datetime, feature_to_idx, pwf, station_to_idx, weather_df):
         },
     )
 
-    train_arr = pwf.utils.create_arr_from_df(
+    train_arr = pwf.dataset._create_arr_from_df(
         df=df_splits["train"],
         station_ids=list(station_to_idx),
         features=list(feature_to_idx),
     )
-    val_arr = pwf.utils.create_arr_from_df(
+    val_arr = pwf.dataset._create_arr_from_df(
         df=df_splits["val"],
         station_ids=list(station_to_idx),
         features=list(feature_to_idx),
     )
-    test_arr = pwf.utils.create_arr_from_df(
+    test_arr = pwf.dataset._create_arr_from_df(
         df=df_splits["test"],
         station_ids=list(station_to_idx),
         features=list(feature_to_idx),
@@ -520,6 +521,7 @@ def _(torch, torch_geometric):
         def __init__(
             self,
             arr,
+            edge_index,
             history_len,
             forecast_len,
             output_idx,
@@ -528,7 +530,8 @@ def _(torch, torch_geometric):
         ):
             super().__init__(root=None, transform=transform)
 
-            self.x = torch.from_numpy(arr)
+            self.x = torch.from_numpy(arr).float()
+            self.edge_index = edge_index.long()
             self.history_len = history_len
             self.forecast_len = forecast_len
             self.output_idx = output_idx
@@ -551,7 +554,11 @@ def _(torch, torch_geometric):
             y_tn = row[:, -1, self.output_idx]
             y = (y_tn - y_t) * self.scaler_std
 
-            return torch_geometric.data.Data(x=x, y=y)
+            return torch_geometric.data.Data(
+                x=x,
+                edge_index=self.edge_index,
+                y=y,
+            )
 
     return (DatasetPyG,)
 
@@ -562,6 +569,7 @@ def _(
     DatasetPyG,
     FORECAST_HOURS,
     HISTORY_HOURS,
+    edge_index,
     feature_to_idx,
     g,
     scaler,
@@ -573,6 +581,7 @@ def _(
     train_loader_pyg = torch_geometric.loader.DataLoader(
         dataset=DatasetPyG(
             arr=train_arr_scaled,
+            edge_index=edge_index,
             history_len=HISTORY_HOURS,
             forecast_len=FORECAST_HOURS,
             output_idx=feature_to_idx["temp_c"],
@@ -585,6 +594,7 @@ def _(
     val_loader_pyg = torch_geometric.loader.DataLoader(
         dataset=DatasetPyG(
             arr=val_arr_scaled,
+            edge_index=edge_index,
             history_len=HISTORY_HOURS,
             forecast_len=FORECAST_HOURS,
             output_idx=feature_to_idx["temp_c"],
@@ -596,6 +606,7 @@ def _(
     test_loader_pyg = torch_geometric.loader.DataLoader(
         dataset=DatasetPyG(
             arr=test_arr_scaled,
+            edge_index=edge_index,
             history_len=HISTORY_HOURS,
             forecast_len=FORECAST_HOURS,
             output_idx=feature_to_idx["temp_c"],
@@ -604,10 +615,11 @@ def _(
         batch_size=BATCH_SIZE,
         shuffle=False,
     )
+    return train_loader_pyg, val_loader_pyg
 
 
 @app.cell
-def _(torch, torch_geometric):
+def _(F, torch, torch_geometric):
     class GNNPyG(torch.nn.Module):
         def __init__(self, n_input, n_hidden, n_output):
             super().__init__()
@@ -615,19 +627,96 @@ def _(torch, torch_geometric):
             self.out = torch.nn.Linear(n_hidden, n_output)
 
         def forward(self, x, edge_index):
-            return self.out(torch.relu(self.conv(x, edge_index)))
+            y = torch.relu(self.conv(x, edge_index))
+            y = self.out(y)
 
-    return
+            return y
+
+    class GCN(torch.nn.Module):
+        def __init__(self, in_channels, hidden_channels):
+            super().__init__()
+            self.conv1 = torch_geometric.nn.GCNConv(in_channels, hidden_channels)
+            self.conv2 = torch_geometric.nn.GCNConv(hidden_channels, 1)
+
+        def forward(self, x, edge_index):
+            x = F.relu(self.conv1(x, edge_index))
+            x = F.dropout(x, training=self.training)
+            x = self.conv2(x, edge_index).squeeze(-1)
+            return x
+
+    return (GCN,)
 
 
 @app.cell
-def _(N):
-    N
+def _(
+    DatasetPyG,
+    FORECAST_HOURS,
+    HISTORY_HOURS,
+    edge_index,
+    feature_to_idx,
+    scaler,
+    train_arr_scaled,
+):
+    dataset = DatasetPyG(
+        arr=train_arr_scaled,
+        edge_index=edge_index,
+        history_len=HISTORY_HOURS,
+        forecast_len=FORECAST_HOURS,
+        output_idx=feature_to_idx["temp_c"],
+        scaler_std=scaler.std_,
+    )
+    return (dataset,)
 
 
 @app.cell
-def _():
-    return
+def _(dataset):
+    dataset[3]
+
+
+@app.cell
+def _(
+    GCN,
+    HISTORY_HOURS,
+    torch,
+    train_arr_scaled,
+    train_loader_pyg,
+    val_loader_pyg,
+):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    N_FEATURES = train_arr_scaled.shape[-1]
+
+    model = GCN(
+        in_channels=HISTORY_HOURS * N_FEATURES,  # flatten time into features
+        hidden_channels=32,
+    ).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    loss_fn = torch.nn.MSELoss()
+
+    def run_epoch(loader, train):
+        model.train() if train else model.eval()
+        total, n = 0.0, 0
+        with torch.set_grad_enabled(train):
+            for batch in loader:
+                batch = batch.to(device)
+                x = batch.x.reshape(-1, HISTORY_HOURS * N_FEATURES)  # [B*28, 6*10]
+                pred = model(x, batch.edge_index)
+                loss = loss_fn(pred, batch.y)
+                if train:
+                    optimizer.zero_grad()
+                    loss.backward()
+                    optimizer.step()
+                total += loss.item() * batch.num_graphs
+                n += batch.num_graphs
+        return total / n
+
+    EPOCHS = 10
+    for epoch in range(1, EPOCHS + 1):
+        train_loss = run_epoch(train_loader_pyg, train=True)
+        val_loss = run_epoch(val_loader_pyg, train=False)
+        print(
+            f"epoch {epoch:2d} | train MSE {train_loss:8.4f} | val MSE {val_loss:8.4f}"
+        )
 
 
 @app.cell

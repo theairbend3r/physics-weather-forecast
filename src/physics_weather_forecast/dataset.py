@@ -4,6 +4,7 @@ import numpy as np
 import polars as pl
 
 import torch
+import torch_geometric
 
 import physics_weather_forecast as pwf
 
@@ -243,6 +244,76 @@ def make_loader_from_arr(
     )
 
     return torch.utils.data.DataLoader(
+        dataset=ds,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        generator=torch.Generator().manual_seed(seed) if shuffle else None,
+        num_workers=4,
+        pin_memory=True,
+        persistent_workers=True,
+    )
+
+
+class GraphDataset(torch_geometric.data.Dataset):
+    def __init__(
+        self,
+        arr,
+        edge_index,
+        history_len,
+        forecast_len,
+        input_feature_idx,
+        output_feature_idx,
+    ):
+        super().__init__(root=None)
+        x = torch.from_numpy(np.ascontiguousarray(arr)).float()
+
+        self.edge_index = edge_index.long()
+
+        self.history_len = history_len
+        self.forecast_len = forecast_len
+
+        self.x_in = x[:, :, input_feature_idx]
+        self.x_out = x[:, :, output_feature_idx]
+
+        self.n = self.x_in.shape[1] - history_len - forecast_len + 1
+
+    def len(self):
+        return self.n
+
+    def get(self, index):
+        h, f = self.history_len, self.forecast_len
+        t = index
+        x = self.x_in[:, t : t + h]
+        y = self.x_out[:, t + h + f - 1]
+
+        return torch_geometric.data.Data(
+            x=x,
+            edge_index=self.edge_index,
+            y=y,
+        )
+
+
+def make_graph_loader_from_arr(
+    arr,
+    edge_index,
+    history_hours,
+    forecast_hours,
+    input_feature_idx,
+    output_feature_idx,
+    batch_size,
+    shuffle,
+    seed,
+):
+    ds = GraphDataset(
+        arr=arr,
+        edge_index=edge_index,
+        history_len=history_hours,
+        forecast_len=forecast_hours,
+        input_feature_idx=input_feature_idx,
+        output_feature_idx=output_feature_idx,
+    )
+
+    return torch_geometric.loader.DataLoader(
         dataset=ds,
         batch_size=batch_size,
         shuffle=shuffle,

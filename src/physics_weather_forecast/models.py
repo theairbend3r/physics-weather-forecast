@@ -5,9 +5,16 @@ import polars as pl
 import sklearn as sk
 
 import torch
+import torch.nn.functional as F
+
 import torch_geometric
 from ignite.metrics import Loss, RootMeanSquaredError
-from ignite.engine import Events, create_supervised_trainer, create_supervised_evaluator
+from ignite.engine import (
+    Engine,
+    Events,
+    create_supervised_trainer,
+    create_supervised_evaluator,
+)
 
 
 from physics_weather_forecast.utils import seed_everything
@@ -16,6 +23,7 @@ from physics_weather_forecast.dataset import (
     make_loader_from_arr,
     arr_from_dataset,
     WindowDataset,
+    make_graph_loader_from_arr,
 )
 
 
@@ -524,6 +532,204 @@ def model_nn_shared_station(
     y_train, y_train_pred = predict(model, train_loader, device)
     y_val, y_val_pred = predict(model, val_loader, device)
     y_test, y_test_pred = predict(model, test_loader, device)
+
+    train_rmse = sk.metrics.root_mean_squared_error(y_train, y_train_pred) * std
+    val_rmse = sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std
+    test_rmse = sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std
+
+    return asdict(
+        Result(
+            model=model_name,
+            model_type="shared_station",
+            input_features=",".join(input_features),
+            output_feature=output_feature,
+            train_rmse=train_rmse,
+            val_rmse=val_rmse,
+            test_rmse=test_rmse,
+        )
+    )
+
+
+# ========= GNN ==============
+class GCN(torch.nn.Module):
+    def __init__(self, in_channels, hidden_channels):
+        super().__init__()
+
+        self.conv1 = torch_geometric.nn.GCNConv(in_channels, hidden_channels)
+        self.conv2 = torch_geometric.nn.GCNConv(hidden_channels, 1)
+
+    def forward(self, batch):
+        x, edge_index = batch.x, batch.edge_index
+
+        x = x.reshape(x.shape[0], -1)
+        x = F.relu(self.conv1(x, edge_index))
+        x = F.dropout(x, training=self.training)
+        x = self.conv2(x, edge_index).squeeze(-1)
+
+        return x
+
+
+class GraphNet(torch.nn.Module):
+    def __init__(self, in_channels, hidden_channels):
+        super().__init__()
+        self.conv1 = torch_geometric.nn.GraphConv(in_channels, hidden_channels)
+        self.conv2 = torch_geometric.nn.GraphConv(hidden_channels, 1)
+
+    def forward(self, batch):
+        x, edge_index = batch.x, batch.edge_index
+        x = x.reshape(x.shape[0], -1)
+
+        x = F.relu(self.conv1(x, edge_index))
+        x = F.dropout(x, training=self.training)
+        x = self.conv2(x, edge_index).squeeze(-1)
+
+        return x
+
+
+def train_gnn(
+    model_fn,
+    train_loader,
+    val_loader,
+    epochs,
+    lr,
+    weight_decay,
+    loss_fn,
+    device,
+    seed,
+):
+    seed_everything(seed)
+
+    model = model_fn().to(device)
+    print("model on:", next(model.parameters()).device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+    def train_step(engine, batch):
+        model.train()
+        batch = batch.to(device)
+        optimizer.zero_grad()
+        y_pred = model(batch)
+        loss = loss_fn(y_pred, batch.y)
+        loss.backward()
+        optimizer.step()
+        return {"loss": loss.item()}
+
+    trainer = Engine(train_step)
+
+    def eval_step(engine, batch):
+        model.eval()
+        with torch.no_grad():
+            batch = batch.to(device)
+            y_pred = model(batch)
+            return y_pred, batch.y
+
+    train_evaluator = Engine(eval_step)
+    Loss(loss_fn).attach(train_evaluator, "loss")
+    RootMeanSquaredError().attach(train_evaluator, "rmse")
+
+    val_evaluator = Engine(eval_step)
+    Loss(loss_fn).attach(val_evaluator, "loss")
+    RootMeanSquaredError().attach(val_evaluator, "rmse")
+
+    @trainer.on(Events.EPOCH_COMPLETED)
+    def log_results(trainer):
+        train_evaluator.run(train_loader)
+        val_evaluator.run(val_loader)
+        tm = train_evaluator.state.metrics
+        vm = val_evaluator.state.metrics
+        print(
+            f"Epoch {trainer.state.epoch:3d}  "
+            f"train_loss {tm['loss']:.4f}  train_rmse {tm['rmse']:.4f}  |  "
+            f"val_loss {vm['loss']:.4f}  val_rmse {vm['rmse']:.4f}"
+        )
+
+    trainer.run(train_loader, max_epochs=epochs)
+
+    return model
+
+
+@torch.no_grad()
+def predict_gnn(model, loader, device):
+    model.eval()
+    ys, preds = [], []
+    for batch in loader:
+        batch = batch.to(device)
+        ys.append(batch.y.cpu())
+        preds.append(model(batch).cpu())
+    return torch.cat(ys).numpy(), torch.cat(preds).numpy()
+
+
+def model_gnn(
+    train_arr_scaled,
+    val_arr_scaled,
+    test_arr_scaled,
+    history_hours,
+    forecast_hours,
+    input_features,
+    output_feature,
+    feature_to_idx,
+    scaler,
+    model_name,
+    model_fn,
+    edge_index,
+    batch_size,
+    epochs,
+    lr,
+    seed,
+    device,
+):
+    input_feature_idx = [feature_to_idx[f] for f in input_features]
+    output_feature_idx = feature_to_idx[output_feature]
+    std = scaler.std_[output_feature_idx]
+
+    train_loader = make_graph_loader_from_arr(
+        arr=train_arr_scaled,
+        edge_index=edge_index,
+        history_hours=history_hours,
+        forecast_hours=forecast_hours,
+        input_feature_idx=input_feature_idx,
+        output_feature_idx=output_feature_idx,
+        batch_size=batch_size,
+        shuffle=True,
+        seed=seed,
+    )
+    val_loader = make_graph_loader_from_arr(
+        arr=val_arr_scaled,
+        edge_index=edge_index,
+        history_hours=history_hours,
+        forecast_hours=forecast_hours,
+        input_feature_idx=input_feature_idx,
+        output_feature_idx=output_feature_idx,
+        batch_size=batch_size,
+        shuffle=False,
+        seed=seed,
+    )
+    test_loader = make_graph_loader_from_arr(
+        arr=test_arr_scaled,
+        edge_index=edge_index,
+        history_hours=history_hours,
+        forecast_hours=forecast_hours,
+        input_feature_idx=input_feature_idx,
+        output_feature_idx=output_feature_idx,
+        batch_size=batch_size,
+        shuffle=False,
+        seed=seed,
+    )
+
+    model = train_gnn(
+        model_fn,
+        train_loader,
+        val_loader,
+        epochs=epochs,
+        lr=lr,
+        weight_decay=1e-4,
+        loss_fn=torch.nn.MSELoss(),
+        device=device,
+        seed=seed,
+    )
+
+    y_train, y_train_pred = predict_gnn(model, train_loader, device)
+    y_val, y_val_pred = predict_gnn(model, val_loader, device)
+    y_test, y_test_pred = predict_gnn(model, test_loader, device)
 
     train_rmse = sk.metrics.root_mean_squared_error(y_train, y_train_pred) * std
     val_rmse = sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std
