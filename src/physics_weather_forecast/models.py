@@ -1,18 +1,19 @@
+import time
+import copy
 from dataclasses import asdict
 
 import numpy as np
-import polars as pl
 import sklearn as sk
 
 import torch
 import torch.nn.functional as F
 
 import torch_geometric
+from ignite.handlers import LRScheduler, EarlyStopping
 from ignite.metrics import Loss, RootMeanSquaredError, RunningAverage
 from ignite.engine import (
     Engine,
     Events,
-    create_supervised_trainer,
     create_supervised_evaluator,
 )
 
@@ -91,7 +92,6 @@ def model_persistence_per_station(
             batch_size=batch_size,
             drop_last=False,
             shuffle=False,
-            device=device,
             seed=seed,
         )
 
@@ -124,7 +124,6 @@ def model_ml_per_station(
     scaler,
     model_name,
     model_fn,
-    device,
 ):
 
     input_feature_idx = [feature_to_idx[f] for f in input_features]
@@ -138,7 +137,6 @@ def model_ml_per_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
-        device=device,
     )
 
     val_dataset = WindowDataset(
@@ -148,7 +146,6 @@ def model_ml_per_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
-        device=device,
     )
 
     test_dataset = WindowDataset(
@@ -158,7 +155,6 @@ def model_ml_per_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
-        device=device,
     )
 
     x_train, y_train = arr_from_dataset(dataset=train_dataset)
@@ -218,7 +214,6 @@ def model_ml_shared_station(
     scaler,
     model_name,
     model_fn,
-    device,
 ):
 
     input_feature_idx = [feature_to_idx[f] for f in input_features]
@@ -232,7 +227,6 @@ def model_ml_shared_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
-        device=device,
     )
 
     val_dataset = WindowDataset(
@@ -242,7 +236,6 @@ def model_ml_shared_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
-        device=device,
     )
 
     test_dataset = WindowDataset(
@@ -252,7 +245,6 @@ def model_ml_shared_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
-        device=device,
     )
 
     x_train, y_train = arr_from_dataset(dataset=train_dataset)
@@ -344,6 +336,7 @@ def train_nn(
     epochs,
     lr,
     weight_decay,
+    patience,
     loss_fn,
     device,
     seed,
@@ -353,30 +346,79 @@ def train_nn(
     model = model_fn().to(device)
     print("model on:", next(model.parameters()).device)
     model = torch.compile(model)
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
-    trainer = create_supervised_trainer(model, optimizer, loss_fn, device=device)
+    # trainer
+    def train_step(engine, batch):
+        model.train()
+        optimizer.zero_grad()
 
+        x, y = batch  # match your current prepare_batch unpacking
+        x, y = x.to(device), y.to(device)
+
+        y_pred = model(x)
+        loss = loss_fn(y_pred, y)
+
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
+
+        return loss.item()
+
+    trainer = Engine(train_step)
+
+    trainer.add_event_handler(Events.EPOCH_COMPLETED, LRScheduler(scheduler))
     RunningAverage(output_transform=lambda x: x).attach(trainer, "avg_loss")
 
+    # validation logger
     val_evaluator = create_supervised_evaluator(
         model,
         metrics={"loss": Loss(loss_fn), "rmse": RootMeanSquaredError()},
         device=device,
     )
 
+    @trainer.on(Events.EPOCH_STARTED)
+    def _t0(e):
+        e.state.t0 = time.perf_counter()
+
     @trainer.on(Events.EPOCH_COMPLETED)
     def log_results(trainer):
         val_evaluator.run(val_loader)
         vm = val_evaluator.state.metrics
+
+        # inside log_results, extend the print:
         print(
             f"Epoch {trainer.state.epoch:3d}/{trainer.state.max_epochs:<3d}"
             f"  |  loss {trainer.state.metrics['avg_loss']:.4f}"
             f"  |  val_loss {vm['loss']:.4f}"
             f"  |  val_rmse {vm['rmse']:.4f}"
+            f"  |  {time.perf_counter() - trainer.state.t0:.1f}s"
         )
 
+    # validation: early stopping + checkpoint
+    best = {"rmse": float("inf"), "state": None}
+
+    @val_evaluator.on(Events.EPOCH_COMPLETED)
+    def track_best(engine):
+        vm = engine.state.metrics
+        if vm["rmse"] < best["rmse"]:
+            best["rmse"] = vm["rmse"]
+            best["state"] = copy.deepcopy(model.state_dict())
+
+    es = EarlyStopping(
+        patience=patience,
+        score_function=lambda engine: round(-engine.state.metrics["rmse"], 3),
+        trainer=trainer,
+    )
+    val_evaluator.add_event_handler(Events.EPOCH_COMPLETED, es)
+
+    # train model
     trainer.run(train_loader, max_epochs=epochs)
+
+    # load best model
+    model.load_state_dict(best["state"])
 
     return model
 
@@ -397,6 +439,7 @@ def model_nn_shared_station(
     batch_size,
     epochs,
     lr,
+    patience,
     seed,
     device,
 ):
@@ -414,7 +457,6 @@ def model_nn_shared_station(
         batch_size=batch_size,
         drop_last=True,
         shuffle=True,
-        device=device,
         seed=seed,
     )
     val_loader = make_loader_from_arr(
@@ -427,7 +469,6 @@ def model_nn_shared_station(
         batch_size=batch_size,
         drop_last=False,
         shuffle=False,
-        device=device,
         seed=seed,
     )
     test_loader = make_loader_from_arr(
@@ -440,7 +481,6 @@ def model_nn_shared_station(
         batch_size=batch_size,
         drop_last=False,
         shuffle=False,
-        device=device,
         seed=seed,
     )
 
@@ -451,6 +491,7 @@ def model_nn_shared_station(
         epochs=epochs,
         lr=lr,
         weight_decay=1e-4,
+        patience=patience,
         loss_fn=torch.nn.MSELoss(),
         device=device,
         seed=seed,
@@ -547,6 +588,7 @@ def train_gnn(
     epochs,
     lr,
     weight_decay,
+    patience,
     loss_fn,
     device,
     seed,
@@ -556,28 +598,36 @@ def train_gnn(
     model = model_fn().to(device)
     print("model on:", next(model.parameters()).device)
     model = torch.compile(model)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+
+    # train step
     def train_step(engine, batch):
         model.train()
-        batch = batch.to(device)
         optimizer.zero_grad()
+
+        batch = batch.to(device)
         y_pred = model(batch)
         loss = loss_fn(y_pred, batch.y)
+
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
+
         return {"loss": loss.item()}
 
     trainer = Engine(train_step)
+    trainer.add_event_handler(Events.EPOCH_COMPLETED, LRScheduler(scheduler))
+    RunningAverage(output_transform=lambda x: x["loss"]).attach(trainer, "avg_loss")
 
+    # validation: logger
     def eval_step(engine, batch):
         model.eval()
         with torch.no_grad():
             batch = batch.to(device)
             y_pred = model(batch)
             return y_pred, batch.y
-
-    RunningAverage(output_transform=lambda x: x["loss"]).attach(trainer, "avg_loss")
 
     val_evaluator = Engine(eval_step)
     Loss(loss_fn).attach(val_evaluator, "loss")
@@ -594,7 +644,28 @@ def train_gnn(
             f"  |  val_rmse {vm['rmse']:.4f}"
         )
 
+    # validation: early stopping + checkpoint
+    best = {"rmse": float("inf"), "state": None}
+
+    @val_evaluator.on(Events.EPOCH_COMPLETED)
+    def track_best(engine):
+        vm = engine.state.metrics
+        if vm["rmse"] < best["rmse"]:
+            best["rmse"] = vm["rmse"]
+            best["state"] = copy.deepcopy(model.state_dict())
+
+    es = EarlyStopping(
+        patience=patience,
+        score_function=lambda engine: round(-engine.state.metrics["rmse"], 3),
+        trainer=trainer,
+    )
+    val_evaluator.add_event_handler(Events.EPOCH_COMPLETED, es)
+
+    # train model
     trainer.run(train_loader, max_epochs=epochs)
+
+    # load best model
+    model.load_state_dict(best["state"])
 
     return model
 

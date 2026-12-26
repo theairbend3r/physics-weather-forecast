@@ -209,34 +209,6 @@ def _(cfg, data, pwf):
     return scaler, test_arr_scaled, train_arr_scaled, val_arr_scaled
 
 
-@app.cell
-def _():
-    # r = pwf.models.model_gnn(
-    #     train_arr_scaled=train_arr_scaled,
-    #     val_arr_scaled=val_arr_scaled,
-    #     test_arr_scaled=test_arr_scaled,
-    #     history_hours=cfg.history_hours,
-    #     forecast_hours=cfg.forecast_hours,
-    #     input_features=data.features,
-    #     output_feature=cfg.output_feature,
-    #     feature_to_idx=data.feature_to_idx,
-    #     scaler=scaler,
-    #     model_name="gcn",
-    #     model_fn=lambda: pwf.models.GCN(
-    #         in_channels=cfg.history_hours * len(data.features),
-    #         hidden_channels=32,
-    #     ),
-    #     edge_index=np.array(data.edges).T,
-    #     batch_size=512,
-    #     epochs=10,
-    #     lr=1e-3,
-    #     seed=cfg.seed,
-    #     device=cfg.device,
-    # )
-    # print(r)
-    return
-
-
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
@@ -284,7 +256,6 @@ def _(
         #     scaler=scaler,
         #     model_name="linear_regression",
         #     model_fn=lambda: sk.linear_model.LinearRegression(),
-        #     device="cpu",
         # ),
         # lambda: pwf.models.model_ml_per_station(
         #     train_arr_scaled=train_arr_scaled,
@@ -309,7 +280,6 @@ def _(
         #     scaler=scaler,
         #     model_name="linear_regression",
         #     model_fn=lambda: sk.linear_model.LinearRegression(),
-        #     device="cpu",
         # ),
         # lambda: pwf.models.model_ml_per_station(
         #     train_arr_scaled=train_arr_scaled,
@@ -334,9 +304,8 @@ def _(
         #     scaler=scaler,
         #     model_name="hist_gradientboosting",
         #     model_fn=lambda: sk.ensemble.HistGradientBoostingRegressor(
-        #         max_iter=100, early_stopping=True, random_state=cfg.seed
+        #         max_iter=200, early_stopping=True, max_leaf_nodes=64, random_state=cfg.seed
         #     ),
-        #     device="cpu",
         # ),
         # lambda: pwf.models.model_ml_shared_station(
         #     train_arr_scaled=train_arr_scaled,
@@ -369,9 +338,8 @@ def _(
         #         max_leaf_nodes=64,
         #         random_state=cfg.seed,
         #     ),
-        #     device="cpu",
         # ),
-        # === NN =====================================
+        # # === NN =====================================
         # lambda: pwf.models.model_nn_shared_station(
         #     train_arr_scaled=train_arr_scaled,
         #     val_arr_scaled=val_arr_scaled,
@@ -386,12 +354,13 @@ def _(
         #     model_name="mlp",
         #     model_fn=lambda: pwf.models.MLP(
         #         n_input=cfg.history_hours * len(data.features),
-        #         n_hidden=[128, 64, 32],
+        #         n_hidden=[64, 32, 16],
         #         n_output=1,
         #     ),
-        #     batch_size=512,
-        #     epochs=9,
+        #     batch_size=2048,
+        #     epochs=100,
         #     lr=3e-4,
+        #     patience=10,
         #     seed=cfg.seed,
         #     device=cfg.device,
         # ),
@@ -410,16 +379,17 @@ def _(
             model_fn=lambda: pwf.models.GRU(
                 n_features=len(data.features),
                 n_hidden=128,
-                n_layers=2,
+                n_layers=3,
                 n_output=1,
             ),
-            batch_size=512,
-            epochs=6,
+            batch_size=2048,
+            epochs=100,
             lr=3e-4,
+            patience=10,
             seed=cfg.seed,
             device=cfg.device,
         ),
-        # == GNN ================================
+        # # == GNN ================================
         # lambda: pwf.models.model_gnn(
         #     train_arr_scaled=train_arr_scaled,
         #     val_arr_scaled=val_arr_scaled,
@@ -433,13 +403,14 @@ def _(
         #     model_name="gcn",
         #     model_fn=lambda: pwf.models.GCN(
         #         in_channels=cfg.history_hours * len(data.features),
-        #         hidden_channels=32,
+        #         hidden_channels=64,
         #         dropout=0.2,
         #     ),
         #     edge_index=np.array(data.edges).T,
         #     batch_size=512,
-        #     epochs=10,
+        #     epochs=100,
         #     lr=3e-4,
+        #     patience=10,
         #     seed=cfg.seed,
         #     device=cfg.device,
         # ),
@@ -456,13 +427,14 @@ def _(
         #     model_name="graphconv",
         #     model_fn=lambda: pwf.models.GraphNet(
         #         in_channels=cfg.history_hours * len(data.features),
-        #         hidden_channels=32,
+        #         hidden_channels=64,
         #         dropout=0.2,
         #     ),
         #     edge_index=np.array(data.edges).T,
         #     batch_size=512,
-        #     epochs=10,
+        #     epochs=100,
         #     lr=3e-4,
+        #     patience=10,
         #     seed=cfg.seed,
         #     device=cfg.device,
         # ),
@@ -506,16 +478,6 @@ def _(
     df = pl.from_dicts(results).with_columns(pl.col("input_features").str.split(by=","))
     print(df)
     df
-
-
-@app.cell
-def _():
-    return
-
-
-@app.cell
-def _():
-    return
 
 
 @app.cell

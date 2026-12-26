@@ -169,7 +169,6 @@ class WindowDataset(torch.utils.data.Dataset):
         input_feature_idx,
         output_feature_idx,
         all_stations_per_batch: bool,
-        device,
     ):
         x = torch.from_numpy(np.ascontiguousarray(arr)).float()
 
@@ -177,8 +176,9 @@ class WindowDataset(torch.utils.data.Dataset):
         self.forecast_len = forecast_len
         self.all_stations_per_batch = all_stations_per_batch
 
-        self.x_in = x[:, :, input_feature_idx].to(device)
-        self.x_out = x[:, :, output_feature_idx].to(device)
+        self.x_in = x[:, :, input_feature_idx]
+        # because we're predicting 1 timestamp at a time
+        self.x_out = x[:, :, output_feature_idx].squeeze(-1)
 
         self.n_windows = self.x_in.shape[1] - history_len - forecast_len + 1
         self.n_stations = self.x_in.shape[0]
@@ -190,6 +190,24 @@ class WindowDataset(torch.utils.data.Dataset):
 
     def __len__(self):
         return self.n
+
+    def __getitems__(self, indices):
+        h, f = self.history_len, self.forecast_len
+        idx = torch.tensor(indices)
+        arange = torch.arange(h)
+
+        if self.all_stations_per_batch:
+            t = idx
+            time_idx = t.view(-1, 1) + arange  # (B, h)
+            x = self.x_in[:, time_idx].permute(1, 0, 2, 3)  # (B, S, h, F)
+            y = self.x_out[:, t + h + f - 1].T  # (B, S)
+        else:
+            s, t = idx // self.n_windows, idx % self.n_windows
+            time_idx = t.view(-1, 1) + arange  # (B, h)
+            x = self.x_in[s.view(-1, 1), time_idx]  # (B, h, F)
+            y = self.x_out[s, t + h + f - 1]  # (B,)
+
+        return list(zip(x.unbind(0), y.unbind(0)))
 
     def __getitem__(self, index):
         h, f = self.history_len, self.forecast_len
@@ -203,6 +221,37 @@ class WindowDataset(torch.utils.data.Dataset):
             y = self.x_out[s, t + h + f - 1]
 
         return x, y
+
+
+def make_loader_from_arr(
+    arr,
+    history_hours,
+    forecast_hours,
+    input_feature_idx,
+    output_feature_idx,
+    all_stations_per_batch,
+    batch_size,
+    shuffle,
+    drop_last,
+    seed,
+):
+    ds = WindowDataset(
+        arr=arr,
+        history_len=history_hours,
+        forecast_len=forecast_hours,
+        input_feature_idx=input_feature_idx,
+        output_feature_idx=output_feature_idx,
+        all_stations_per_batch=all_stations_per_batch,
+    )
+
+    return torch.utils.data.DataLoader(
+        dataset=ds,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        generator=torch.Generator().manual_seed(seed) if shuffle else None,
+        drop_last=drop_last,
+        num_workers=0,
+    )
 
 
 def arr_from_dataset(dataset):
@@ -224,39 +273,21 @@ def arr_from_dataset(dataset):
     return x_arr, y_arr
 
 
-def make_loader_from_arr(
-    arr,
-    history_hours,
-    forecast_hours,
-    input_feature_idx,
-    output_feature_idx,
-    all_stations_per_batch,
-    batch_size,
-    shuffle,
-    drop_last,
-    device,
-    seed,
-):
-    ds = WindowDataset(
-        arr=arr,
-        history_len=history_hours,
-        forecast_len=forecast_hours,
-        input_feature_idx=input_feature_idx,
-        output_feature_idx=output_feature_idx,
-        all_stations_per_batch=all_stations_per_batch,
-        device=device,
-    )
+# vectorised version of above
+# def arr_from_dataset(dataset):
+#     h, f = dataset.history_len, dataset.forecast_len
+#     t = torch.arange(len(dataset))
+#     arange = torch.arange(h)
+#
+#     time_idx = t.view(-1, 1) + arange  # (n, h)
+#     x = dataset.x_in[:, time_idx].permute(1, 0, 2, 3)  # (n, S, h, F)
+#     y = dataset.x_out[:, t + h + f - 1].T  # (n, S)
 
-    return torch.utils.data.DataLoader(
-        dataset=ds,
-        batch_size=batch_size,
-        shuffle=shuffle,
-        generator=torch.Generator().manual_seed(seed) if shuffle else None,
-        num_workers=0,
-        pin_memory=False,
-        persistent_workers=False,
-        drop_last=drop_last,
-    )
+#     # (station, hours, history, features) / (station, hours)
+#     x = np.moveaxis(x.numpy(), 0, 1)
+#     y = np.moveaxis(y.numpy(), 0, 1)
+#
+#     return x, y
 
 
 class GraphDataset(torch_geometric.data.Dataset):
@@ -268,21 +299,19 @@ class GraphDataset(torch_geometric.data.Dataset):
         forecast_len,
         input_feature_idx,
         output_feature_idx,
-        device,
     ):
         super().__init__(root=None)
 
         x = torch.from_numpy(np.ascontiguousarray(arr)).float()
 
-        self.edge_index = (
-            torch.tensor(edge_index, dtype=torch.long).contiguous().to(device)
-        )
+        self.edge_index = torch.tensor(edge_index, dtype=torch.long).contiguous()
 
         self.history_len = history_len
         self.forecast_len = forecast_len
 
-        self.x_in = x[:, :, input_feature_idx].to(device)
-        self.x_out = x[:, :, output_feature_idx].to(device)
+        self.x_in = x[:, :, input_feature_idx]
+        # because we're predicting 1 timestamp at a time
+        self.x_out = x[:, :, output_feature_idx].squeeze(-1)
 
         self.n = self.x_in.shape[1] - history_len - forecast_len + 1
 
@@ -322,7 +351,6 @@ def make_graph_loader_from_arr(
         forecast_len=forecast_hours,
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
-        device=device,
     )
 
     return torch_geometric.loader.DataLoader(
@@ -330,8 +358,8 @@ def make_graph_loader_from_arr(
         batch_size=batch_size,
         shuffle=shuffle,
         generator=torch.Generator().manual_seed(seed) if shuffle else None,
-        num_workers=0,
-        pin_memory=False,
-        persistent_workers=False,
         drop_last=drop_last,
+        num_workers=4,
+        pin_memory=True,
+        persistent_workers=True,
     )
