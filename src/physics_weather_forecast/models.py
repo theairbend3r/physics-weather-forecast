@@ -357,7 +357,7 @@ def train_nn(
 
     trainer = create_supervised_trainer(model, optimizer, loss_fn, device=device)
 
-    RunningAverage(output_transform=lambda x: x["loss"]).attach(trainer, "avg_loss")
+    RunningAverage(output_transform=lambda x: x).attach(trainer, "avg_loss")
 
     val_evaluator = create_supervised_evaluator(
         model,
@@ -479,35 +479,62 @@ def model_nn_shared_station(
 
 # ========= GNN ==============
 class GCN(torch.nn.Module):
-    def __init__(self, in_channels, hidden_channels):
+    def __init__(self, in_channels, hidden_channels, dropout):
         super().__init__()
 
         self.conv1 = torch_geometric.nn.GCNConv(in_channels, hidden_channels)
-        self.conv2 = torch_geometric.nn.GCNConv(hidden_channels, 1)
+        self.conv2 = torch_geometric.nn.GCNConv(hidden_channels, hidden_channels)
+        self.conv3 = torch_geometric.nn.GCNConv(hidden_channels, 1)
+
+        self.drop1 = torch.nn.Dropout(dropout)
+        self.drop2 = torch.nn.Dropout(dropout)
 
     def forward(self, batch):
         x, edge_index = batch.x, batch.edge_index
-
         x = x.reshape(x.shape[0], -1)
-        x = F.relu(self.conv1(x, edge_index))
-        x = F.dropout(x, training=self.training)
-        x = self.conv2(x, edge_index).squeeze(-1)
+
+        x = self.drop1(F.relu(self.conv1(x, edge_index)))
+        x = self.drop2(F.relu(self.conv2(x, edge_index)))
+        x = self.conv3(x, edge_index).squeeze(-1)
 
         return x
 
 
 class GraphNet(torch.nn.Module):
-    def __init__(self, in_channels, hidden_channels):
+    def __init__(self, in_channels, hidden_channels, dropout):
         super().__init__()
         self.conv1 = torch_geometric.nn.GraphConv(in_channels, hidden_channels)
         self.conv2 = torch_geometric.nn.GraphConv(hidden_channels, 1)
+
+        self.drop1 = torch.nn.Dropout(dropout)
 
     def forward(self, batch):
         x, edge_index = batch.x, batch.edge_index
         x = x.reshape(x.shape[0], -1)
 
-        x = F.relu(self.conv1(x, edge_index))
-        x = F.dropout(x, training=self.training)
+        x = self.drop1(F.relu(self.conv1(x, edge_index)))
+        x = self.conv2(x, edge_index).squeeze(-1)
+
+        return x
+
+
+class GAT(torch.nn.Module):
+    def __init__(self, in_channels, hidden_channels, heads, dropout):
+        super().__init__()
+        self.conv1 = torch_geometric.nn.GATConv(
+            in_channels, hidden_channels, heads=heads, concat=True
+        )
+        self.conv2 = torch_geometric.nn.GATConv(
+            hidden_channels * heads, 1, heads=1, concat=False
+        )
+
+        self.drop1 = torch.nn.Dropout(dropout)
+
+    def forward(self, batch):
+        x, edge_index = batch.x, batch.edge_index
+        x = x.reshape(x.shape[0], -1)
+
+        x = self.drop1(F.elu(self.conv1(x, edge_index)))
         x = self.conv2(x, edge_index).squeeze(-1)
 
         return x

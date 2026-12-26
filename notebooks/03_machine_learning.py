@@ -15,11 +15,13 @@ def _(mo):
 def _():
     import marimo as mo
 
+    import time
     import datetime
     from pathlib import Path
     from pprint import pprint
     from dataclasses import dataclass, field
 
+    import numpy as np
     import polars as pl
     import sklearn as sk
 
@@ -29,7 +31,19 @@ def _():
 
     import physics_weather_forecast as pwf
 
-    return Path, dataclass, datetime, field, mo, plt, pprint, pwf, torch
+    return (
+        Path,
+        dataclass,
+        datetime,
+        field,
+        mo,
+        pl,
+        plt,
+        pprint,
+        pwf,
+        time,
+        torch,
+    )
 
 
 @app.cell
@@ -38,7 +52,13 @@ def _(Path, dataclass, datetime, field, pprint, torch):
     class Config:
         # experiment
         seed: int = 99
-        device: str = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device: str = (
+            torch.device("cuda")
+            if torch.cuda.is_available()
+            else torch.device("mps")
+            if torch.backends.mps.is_available()
+            else torch.device("cpu")
+        )
 
         # data
         stations_data_path: Path = Path("./data/meta/stations_meta.csv")
@@ -83,13 +103,6 @@ def _(mo):
 
 
 @app.cell
-def _():
-    # edge_index = torch.tensor(edges, dtype=torch.long).T.contiguous()
-    # edge_index
-    return
-
-
-@app.cell
 def _(pwf):
     data = pwf.dataset.load_weather_data(
         weather_data_path="./data/processed/weather_data_processed.parquet",
@@ -97,16 +110,6 @@ def _(pwf):
         max_km=100,
     )
     return (data,)
-
-
-@app.cell
-def _(data):
-    data.weather_df
-
-
-@app.cell
-def _(data):
-    data.feature_to_idx
 
 
 @app.cell(expand_output=True)
@@ -207,55 +210,31 @@ def _(cfg, data, pwf):
 
 
 @app.cell
-def _(
-    cfg,
-    data,
-    pwf,
-    scaler,
-    test_arr_scaled,
-    torch,
-    train_arr_scaled,
-    val_arr_scaled,
-):
-    edge_index = torch.tensor(data.edges, dtype=torch.long).t().contiguous()
-    INPUT_FEATURES = [
-        "temp_c",
-        "dewpoint_c",
-        "wind_u_ms",
-        "wind_v_ms",
-        "radiation_wm2",
-        "precip_log1p",
-        "hour_sin",
-        "hour_cos",
-        "day_sin",
-        "day_cos",
-        "station_x",
-        "station_y",
-        "station_altitude",
-    ]  # 13 features
-
-    result = pwf.models.model_gnn(
-        train_arr_scaled=train_arr_scaled,
-        val_arr_scaled=val_arr_scaled,
-        test_arr_scaled=test_arr_scaled,
-        history_hours=cfg.history_hours,
-        forecast_hours=cfg.forecast_hours,
-        input_features=INPUT_FEATURES,
-        output_feature=cfg.output_feature,
-        feature_to_idx=data.feature_to_idx,
-        scaler=scaler,
-        model_name="gcn",
-        model_fn=lambda: pwf.models.GCN(
-            in_channels=cfg.history_hours * len(INPUT_FEATURES),  # e.g. 6 * 13 = 78
-            hidden_channels=32,
-        ),
-        edge_index=edge_index,
-        batch_size=256,
-        epochs=5,
-        lr=1e-3,
-        seed=cfg.seed,
-        device=cfg.device,
-    )
+def _():
+    # r = pwf.models.model_gnn(
+    #     train_arr_scaled=train_arr_scaled,
+    #     val_arr_scaled=val_arr_scaled,
+    #     test_arr_scaled=test_arr_scaled,
+    #     history_hours=cfg.history_hours,
+    #     forecast_hours=cfg.forecast_hours,
+    #     input_features=data.features,
+    #     output_feature=cfg.output_feature,
+    #     feature_to_idx=data.feature_to_idx,
+    #     scaler=scaler,
+    #     model_name="gcn",
+    #     model_fn=lambda: pwf.models.GCN(
+    #         in_channels=cfg.history_hours * len(data.features),
+    #         hidden_channels=32,
+    #     ),
+    #     edge_index=np.array(data.edges).T,
+    #     batch_size=512,
+    #     epochs=10,
+    #     lr=1e-3,
+    #     seed=cfg.seed,
+    #     device=cfg.device,
+    # )
+    # print(r)
+    return
 
 
 @app.cell(hide_code=True)
@@ -266,176 +245,267 @@ def _(mo):
 
 
 @app.cell
-def _():
-    # results = [
-    #     pwf.models.model_diurnal_per_station(
-    #         df=data.weather_df,
-    #         splits=cfg.splits,
-    #         forecast_hours=cfg.forecast_hours,
-    #         output_feature=cfg.output_feature,
-    #     ),
-    #     pwf.models.model_persistence_per_station(
-    #         train_arr_scaled=train_arr_scaled,
-    #         val_arr_scaled=val_arr_scaled,
-    #         test_arr_scaled=test_arr_scaled,
-    #         history_hours=cfg.history_hours,
-    #         forecast_hours=cfg.forecast_hours,
-    #         input_features=[cfg.output_feature],
-    #         output_feature=cfg.output_feature,
-    #         feature_to_idx=data.feature_to_idx,
-    #         scaler=scaler,
-    #         batch_size=2048,
-    #         seed=cfg.seed,
-    #         device=cfg.device,
-    #     ),
-    #     pwf.models.model_ml_per_station(
-    #         train_arr_scaled=train_arr_scaled,
-    #         val_arr_scaled=val_arr_scaled,
-    #         test_arr_scaled=test_arr_scaled,
-    #         history_hours=cfg.history_hours,
-    #         forecast_hours=cfg.forecast_hours,
-    #         input_features=[cfg.output_feature],
-    #         output_feature=cfg.output_feature,
-    #         feature_to_idx=data.feature_to_idx,
-    #         scaler=scaler,
-    #         model_name="linear_regression",
-    #         model_fn=lambda: sk.linear_model.LinearRegression(),
-    #     ),
-    #     pwf.models.model_ml_per_station(
-    #         train_arr_scaled=train_arr_scaled,
-    #         val_arr_scaled=val_arr_scaled,
-    #         test_arr_scaled=test_arr_scaled,
-    #         history_hours=cfg.history_hours,
-    #         forecast_hours=cfg.forecast_hours,
-    #         input_features=[
-    #             "temp_c",
-    #             "dewpoint_c",
-    #             "wind_u_ms",
-    #             "wind_v_ms",
-    #             "radiation_wm2",
-    #             "precip_log1p",
-    #             "hour_sin",
-    #             "hour_cos",
-    #             "day_sin",
-    #             "day_cos",
-    #         ],
-    #         output_feature=cfg.output_feature,
-    #         feature_to_idx=data.feature_to_idx,
-    #         scaler=scaler,
-    #         model_name="linear_regression",
-    #         model_fn=lambda: sk.linear_model.LinearRegression(),
-    #     ),
-    #     pwf.models.model_ml_per_station(
-    #         train_arr_scaled=train_arr_scaled,
-    #         val_arr_scaled=val_arr_scaled,
-    #         test_arr_scaled=test_arr_scaled,
-    #         history_hours=cfg.history_hours,
-    #         forecast_hours=cfg.forecast_hours,
-    #         input_features=[
-    #             "temp_c",
-    #             "dewpoint_c",
-    #             "wind_u_ms",
-    #             "wind_v_ms",
-    #             "radiation_wm2",
-    #             "precip_log1p",
-    #             "hour_sin",
-    #             "hour_cos",
-    #             "day_sin",
-    #             "day_cos",
-    #         ],
-    #         output_feature=cfg.output_feature,
-    #         feature_to_idx=data.feature_to_idx,
-    #         scaler=scaler,
-    #         model_name="hist_gradientboosting",
-    #         model_fn=lambda: sk.ensemble.HistGradientBoostingRegressor(
-    #             max_iter=100, early_stopping=True, random_state=cfg.seed
-    #         ),
-    #     ),
-    #     pwf.models.model_ml_shared_station(
-    #         train_arr_scaled=train_arr_scaled,
-    #         val_arr_scaled=val_arr_scaled,
-    #         test_arr_scaled=test_arr_scaled,
-    #         history_hours=cfg.history_hours,
-    #         forecast_hours=cfg.forecast_hours,
-    #         input_features=[
-    #             "temp_c",
-    #             "dewpoint_c",
-    #             "wind_u_ms",
-    #             "wind_v_ms",
-    #             "radiation_wm2",
-    #             "precip_log1p",
-    #             "hour_sin",
-    #             "hour_cos",
-    #             "day_sin",
-    #             "day_cos",
-    #             "station_x",
-    #             "station_y",
-    #             "station_altitude",
-    #         ],
-    #         output_feature=cfg.output_feature,
-    #         feature_to_idx=data.feature_to_idx,
-    #         scaler=scaler,
-    #         model_name="hist_gradientboost",
-    #         model_fn=lambda: sk.ensemble.HistGradientBoostingRegressor(
-    #             max_iter=200,
-    #             early_stopping=True,
-    #             max_leaf_nodes=64,
-    #             random_state=cfg.seed,
-    #         ),
-    #     ),
-    #     pwf.models.model_nn_shared_station(
-    #         train_arr_scaled=train_arr_scaled,
-    #         val_arr_scaled=val_arr_scaled,
-    #         test_arr_scaled=test_arr_scaled,
-    #         history_hours=cfg.history_hours,
-    #         forecast_hours=cfg.forecast_hours,
-    #         input_features=data.features,
-    #         output_feature=cfg.output_feature,
-    #         all_stations_per_batch=False,
-    #         feature_to_idx=data.feature_to_idx,
-    #         scaler=scaler,
-    #         model_name="mlp",
-    #         model_fn=lambda: pwf.models.MLP(
-    #             n_input=cfg.history_hours * len(data.features),
-    #             n_hidden=[128, 64, 32],
-    #             n_output=1,
-    #         ),
-    #         batch_size=1024,
-    #         epochs=15,
-    #         lr=1e-3,
-    #         seed=cfg.seed,
-    #         device=cfg.device,
-    #     ),
-    #     pwf.models.model_nn_shared_station(
-    #         train_arr_scaled=train_arr_scaled,
-    #         val_arr_scaled=val_arr_scaled,
-    #         test_arr_scaled=test_arr_scaled,
-    #         history_hours=cfg.history_hours,
-    #         forecast_hours=cfg.forecast_hours,
-    #         input_features=data.features,
-    #         output_feature=cfg.output_feature,
-    #         all_stations_per_batch=False,
-    #         feature_to_idx=data.feature_to_idx,
-    #         scaler=scaler,
-    #         model_name="gru",
-    #         model_fn=lambda: pwf.models.GRU(
-    #             n_features=len(data.features),
-    #             n_hidden=128,
-    #             n_layers=2,
-    #             n_output=1,
-    #         ),
-    #         batch_size=1024,
-    #         epochs=15,
-    #         lr=1e-3,
-    #         seed=cfg.seed,
-    #         device=cfg.device,
-    #     ),
-    # ]
+def _(
+    cfg,
+    data,
+    pl,
+    pprint,
+    pwf,
+    scaler,
+    test_arr_scaled,
+    time,
+    train_arr_scaled,
+    val_arr_scaled,
+):
+    experiments = [
+        # lambda: pwf.models.model_persistence_per_station(
+        #     train_arr_scaled=train_arr_scaled,
+        #     val_arr_scaled=val_arr_scaled,
+        #     test_arr_scaled=test_arr_scaled,
+        #     history_hours=cfg.history_hours,
+        #     forecast_hours=cfg.forecast_hours,
+        #     input_features=[cfg.output_feature],
+        #     output_feature=cfg.output_feature,
+        #     feature_to_idx=data.feature_to_idx,
+        #     scaler=scaler,
+        #     batch_size=1024,
+        #     seed=cfg.seed,
+        #     device="cpu",
+        # ),
+        # lambda: pwf.models.model_ml_per_station(
+        #     train_arr_scaled=train_arr_scaled,
+        #     val_arr_scaled=val_arr_scaled,
+        #     test_arr_scaled=test_arr_scaled,
+        #     history_hours=cfg.history_hours,
+        #     forecast_hours=cfg.forecast_hours,
+        #     input_features=[cfg.output_feature],
+        #     output_feature=cfg.output_feature,
+        #     feature_to_idx=data.feature_to_idx,
+        #     scaler=scaler,
+        #     model_name="linear_regression",
+        #     model_fn=lambda: sk.linear_model.LinearRegression(),
+        #     device="cpu",
+        # ),
+        # lambda: pwf.models.model_ml_per_station(
+        #     train_arr_scaled=train_arr_scaled,
+        #     val_arr_scaled=val_arr_scaled,
+        #     test_arr_scaled=test_arr_scaled,
+        #     history_hours=cfg.history_hours,
+        #     forecast_hours=cfg.forecast_hours,
+        #     input_features=[
+        #         "temp_c",
+        #         "dewpoint_c",
+        #         "wind_u_ms",
+        #         "wind_v_ms",
+        #         "radiation_wm2",
+        #         "precip_log1p",
+        #         "hour_sin",
+        #         "hour_cos",
+        #         "day_sin",
+        #         "day_cos",
+        #     ],
+        #     output_feature=cfg.output_feature,
+        #     feature_to_idx=data.feature_to_idx,
+        #     scaler=scaler,
+        #     model_name="linear_regression",
+        #     model_fn=lambda: sk.linear_model.LinearRegression(),
+        #     device="cpu",
+        # ),
+        # lambda: pwf.models.model_ml_per_station(
+        #     train_arr_scaled=train_arr_scaled,
+        #     val_arr_scaled=val_arr_scaled,
+        #     test_arr_scaled=test_arr_scaled,
+        #     history_hours=cfg.history_hours,
+        #     forecast_hours=cfg.forecast_hours,
+        #     input_features=[
+        #         "temp_c",
+        #         "dewpoint_c",
+        #         "wind_u_ms",
+        #         "wind_v_ms",
+        #         "radiation_wm2",
+        #         "precip_log1p",
+        #         "hour_sin",
+        #         "hour_cos",
+        #         "day_sin",
+        #         "day_cos",
+        #     ],
+        #     output_feature=cfg.output_feature,
+        #     feature_to_idx=data.feature_to_idx,
+        #     scaler=scaler,
+        #     model_name="hist_gradientboosting",
+        #     model_fn=lambda: sk.ensemble.HistGradientBoostingRegressor(
+        #         max_iter=100, early_stopping=True, random_state=cfg.seed
+        #     ),
+        #     device="cpu",
+        # ),
+        # lambda: pwf.models.model_ml_shared_station(
+        #     train_arr_scaled=train_arr_scaled,
+        #     val_arr_scaled=val_arr_scaled,
+        #     test_arr_scaled=test_arr_scaled,
+        #     history_hours=cfg.history_hours,
+        #     forecast_hours=cfg.forecast_hours,
+        #     input_features=[
+        #         "temp_c",
+        #         "dewpoint_c",
+        #         "wind_u_ms",
+        #         "wind_v_ms",
+        #         "radiation_wm2",
+        #         "precip_log1p",
+        #         "hour_sin",
+        #         "hour_cos",
+        #         "day_sin",
+        #         "day_cos",
+        #         "station_x",
+        #         "station_y",
+        #         "station_altitude",
+        #     ],
+        #     output_feature=cfg.output_feature,
+        #     feature_to_idx=data.feature_to_idx,
+        #     scaler=scaler,
+        #     model_name="hist_gradientboost",
+        #     model_fn=lambda: sk.ensemble.HistGradientBoostingRegressor(
+        #         max_iter=200,
+        #         early_stopping=True,
+        #         max_leaf_nodes=64,
+        #         random_state=cfg.seed,
+        #     ),
+        #     device="cpu",
+        # ),
+        # === NN =====================================
+        # lambda: pwf.models.model_nn_shared_station(
+        #     train_arr_scaled=train_arr_scaled,
+        #     val_arr_scaled=val_arr_scaled,
+        #     test_arr_scaled=test_arr_scaled,
+        #     history_hours=cfg.history_hours,
+        #     forecast_hours=cfg.forecast_hours,
+        #     input_features=data.features,
+        #     output_feature=cfg.output_feature,
+        #     all_stations_per_batch=False,
+        #     feature_to_idx=data.feature_to_idx,
+        #     scaler=scaler,
+        #     model_name="mlp",
+        #     model_fn=lambda: pwf.models.MLP(
+        #         n_input=cfg.history_hours * len(data.features),
+        #         n_hidden=[128, 64, 32],
+        #         n_output=1,
+        #     ),
+        #     batch_size=512,
+        #     epochs=9,
+        #     lr=3e-4,
+        #     seed=cfg.seed,
+        #     device=cfg.device,
+        # ),
+        lambda: pwf.models.model_nn_shared_station(
+            train_arr_scaled=train_arr_scaled,
+            val_arr_scaled=val_arr_scaled,
+            test_arr_scaled=test_arr_scaled,
+            history_hours=cfg.history_hours,
+            forecast_hours=cfg.forecast_hours,
+            input_features=data.features,
+            output_feature=cfg.output_feature,
+            all_stations_per_batch=False,
+            feature_to_idx=data.feature_to_idx,
+            scaler=scaler,
+            model_name="gru",
+            model_fn=lambda: pwf.models.GRU(
+                n_features=len(data.features),
+                n_hidden=128,
+                n_layers=2,
+                n_output=1,
+            ),
+            batch_size=512,
+            epochs=6,
+            lr=3e-4,
+            seed=cfg.seed,
+            device=cfg.device,
+        ),
+        # == GNN ================================
+        # lambda: pwf.models.model_gnn(
+        #     train_arr_scaled=train_arr_scaled,
+        #     val_arr_scaled=val_arr_scaled,
+        #     test_arr_scaled=test_arr_scaled,
+        #     history_hours=cfg.history_hours,
+        #     forecast_hours=cfg.forecast_hours,
+        #     input_features=data.features,
+        #     output_feature=cfg.output_feature,
+        #     feature_to_idx=data.feature_to_idx,
+        #     scaler=scaler,
+        #     model_name="gcn",
+        #     model_fn=lambda: pwf.models.GCN(
+        #         in_channels=cfg.history_hours * len(data.features),
+        #         hidden_channels=32,
+        #         dropout=0.2,
+        #     ),
+        #     edge_index=np.array(data.edges).T,
+        #     batch_size=512,
+        #     epochs=10,
+        #     lr=3e-4,
+        #     seed=cfg.seed,
+        #     device=cfg.device,
+        # ),
+        # lambda: pwf.models.model_gnn(
+        #     train_arr_scaled=train_arr_scaled,
+        #     val_arr_scaled=val_arr_scaled,
+        #     test_arr_scaled=test_arr_scaled,
+        #     history_hours=cfg.history_hours,
+        #     forecast_hours=cfg.forecast_hours,
+        #     input_features=data.features,
+        #     output_feature=cfg.output_feature,
+        #     feature_to_idx=data.feature_to_idx,
+        #     scaler=scaler,
+        #     model_name="graphconv",
+        #     model_fn=lambda: pwf.models.GraphNet(
+        #         in_channels=cfg.history_hours * len(data.features),
+        #         hidden_channels=32,
+        #         dropout=0.2,
+        #     ),
+        #     edge_index=np.array(data.edges).T,
+        #     batch_size=512,
+        #     epochs=10,
+        #     lr=3e-4,
+        #     seed=cfg.seed,
+        #     device=cfg.device,
+        # ),
+        # lambda: pwf.models.model_gnn(
+        #     train_arr_scaled=train_arr_scaled,
+        #     val_arr_scaled=val_arr_scaled,
+        #     test_arr_scaled=test_arr_scaled,
+        #     history_hours=cfg.history_hours,
+        #     forecast_hours=cfg.forecast_hours,
+        #     input_features=data.features,
+        #     output_feature=cfg.output_feature,
+        #     feature_to_idx=data.feature_to_idx,
+        #     scaler=scaler,
+        #     model_name="gat",
+        #     model_fn=lambda: pwf.models.GAT(
+        #         in_channels=cfg.history_hours * len(data.features),
+        #         hidden_channels=32,
+        #         heads=4,
+        #         dropout=0.2,
+        #     ),
+        #     edge_index=np.array(data.edges).T,
+        #     batch_size=512,
+        #     epochs=10,
+        #     lr=3e-4,
+        #     seed=cfg.seed,
+        #     device=cfg.device,
+        # ),
+    ]
 
-    # df = pl.from_dicts(results).with_columns(pl.col("input_features").str.split(by=","))
-    # print(df)
-    # df
-    return
+    results = []
+    for i, fn in enumerate(experiments, start=1):
+        print(f"\n[{i}/{len(experiments)}] started...")
+
+        t0 = time.perf_counter()
+        res = fn()
+        results.append(res)
+
+        print(f"[{i}/{len(experiments)}] finished in {time.perf_counter() - t0:.1f}s")
+        pprint(res)
+
+    df = pl.from_dicts(results).with_columns(pl.col("input_features").str.split(by=","))
+    print(df)
+    df
 
 
 @app.cell
