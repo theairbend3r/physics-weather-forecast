@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 
 import torch_geometric
-from ignite.metrics import Loss, RootMeanSquaredError
+from ignite.metrics import Loss, RootMeanSquaredError, RunningAverage
 from ignite.engine import (
     Engine,
     Events,
@@ -25,92 +25,6 @@ from physics_weather_forecast.dataset import (
     WindowDataset,
     make_graph_loader_from_arr,
 )
-
-
-def model_diurnal_per_station(df, splits, forecast_hours, output_feature):
-    train_df = df.filter(
-        pl.col("datetime").is_between(*splits["train"], closed="left")
-    ).select(["station_id", "datetime", output_feature])
-    val_df = df.filter(pl.col("datetime").is_between(*splits["val"], closed="left"))
-    test_df = df.filter(pl.col("datetime").is_between(*splits["test"], closed="left"))
-
-    model = (
-        train_df.sort("station_id", "datetime")
-        .with_columns(
-            future_output=pl.col(output_feature)
-            .shift(-forecast_hours)
-            .over("station_id"),
-            hour=pl.col("datetime").dt.hour(),
-            day=pl.col("datetime").dt.ordinal_day(),
-        )
-        .drop_nulls("future_output")
-        .group_by(["station_id", "hour", "day"], maintain_order=True)
-        .agg(
-            pred_future_output=pl.col("future_output").mean(),
-            n=pl.len(),
-        )
-    )
-
-    val_df_error = (
-        val_df.sort("station_id", "datetime")
-        .with_columns(
-            true_future_output=pl.col(output_feature)
-            .shift(-forecast_hours)
-            .over("station_id"),
-            hour=pl.col("datetime").dt.hour(),
-            day=pl.col("datetime").dt.ordinal_day(),
-        )
-        .drop_nulls("true_future_output")
-        .select(
-            [
-                "station_id",
-                "hour",
-                "day",
-                output_feature,
-                "true_future_output",
-            ]
-        )
-        .join(model, on=["station_id", "hour", "day"], how="left")
-        .with_columns(error=pl.col("pred_future_output") - pl.col("true_future_output"))
-    )
-
-    test_df_error = (
-        test_df.sort("station_id", "datetime")
-        .with_columns(
-            true_future_output=pl.col(output_feature)
-            .shift(-forecast_hours)
-            .over("station_id"),
-            hour=pl.col("datetime").dt.hour(),
-            day=pl.col("datetime").dt.ordinal_day(),
-        )
-        .drop_nulls("true_future_output")
-        .select(
-            [
-                "station_id",
-                "hour",
-                "day",
-                output_feature,
-                "true_future_output",
-            ]
-        )
-        .join(model, on=["station_id", "hour", "day"], how="left")
-        .with_columns(error=pl.col("pred_future_output") - pl.col("true_future_output"))
-    )
-
-    test_rmse = (test_df_error["error"] ** 2).mean() ** 0.5
-    val_rmse = (val_df_error["error"] ** 2).mean() ** 0.5
-
-    return asdict(
-        Result(
-            model="diurnal",
-            model_type="per_station",
-            input_features=output_feature,
-            output_feature=output_feature,
-            train_rmse=None,
-            val_rmse=val_rmse,
-            test_rmse=test_rmse,
-        )
-    )
 
 
 class Persistence(torch.nn.Module):
@@ -175,7 +89,9 @@ def model_persistence_per_station(
             output_feature_idx=output_feature_idx,
             all_stations_per_batch=False,
             batch_size=batch_size,
+            drop_last=False,
             shuffle=False,
+            device=device,
             seed=seed,
         )
 
@@ -208,6 +124,7 @@ def model_ml_per_station(
     scaler,
     model_name,
     model_fn,
+    device,
 ):
 
     input_feature_idx = [feature_to_idx[f] for f in input_features]
@@ -221,6 +138,7 @@ def model_ml_per_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
+        device=device,
     )
 
     val_dataset = WindowDataset(
@@ -230,6 +148,7 @@ def model_ml_per_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
+        device=device,
     )
 
     test_dataset = WindowDataset(
@@ -239,6 +158,7 @@ def model_ml_per_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
+        device=device,
     )
 
     x_train, y_train = arr_from_dataset(dataset=train_dataset)
@@ -298,6 +218,7 @@ def model_ml_shared_station(
     scaler,
     model_name,
     model_fn,
+    device,
 ):
 
     input_feature_idx = [feature_to_idx[f] for f in input_features]
@@ -311,6 +232,7 @@ def model_ml_shared_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
+        device=device,
     )
 
     val_dataset = WindowDataset(
@@ -320,6 +242,7 @@ def model_ml_shared_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
+        device=device,
     )
 
     test_dataset = WindowDataset(
@@ -329,6 +252,7 @@ def model_ml_shared_station(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=True,
+        device=device,
     )
 
     x_train, y_train = arr_from_dataset(dataset=train_dataset)
@@ -428,15 +352,13 @@ def train_nn(
 
     model = model_fn().to(device)
     print("model on:", next(model.parameters()).device)
+    model = torch.compile(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
     trainer = create_supervised_trainer(model, optimizer, loss_fn, device=device)
 
-    train_evaluator = create_supervised_evaluator(
-        model,
-        metrics={"loss": Loss(loss_fn), "rmse": RootMeanSquaredError()},
-        device=device,
-    )
+    RunningAverage(output_transform=lambda x: x["loss"]).attach(trainer, "avg_loss")
+
     val_evaluator = create_supervised_evaluator(
         model,
         metrics={"loss": Loss(loss_fn), "rmse": RootMeanSquaredError()},
@@ -445,14 +367,13 @@ def train_nn(
 
     @trainer.on(Events.EPOCH_COMPLETED)
     def log_results(trainer):
-        train_evaluator.run(train_loader)
         val_evaluator.run(val_loader)
-        tm = train_evaluator.state.metrics
         vm = val_evaluator.state.metrics
         print(
-            f"Epoch {trainer.state.epoch:3d}  "
-            f"train_loss {tm['loss']:.4f}  train_rmse {tm['rmse']:.4f}  |  "
-            f"val_loss {vm['loss']:.4f}  val_rmse {vm['rmse']:.4f}"
+            f"Epoch {trainer.state.epoch:3d}/{trainer.state.max_epochs:<3d}"
+            f"  |  loss {trainer.state.metrics['avg_loss']:.4f}"
+            f"  |  val_loss {vm['loss']:.4f}"
+            f"  |  val_rmse {vm['rmse']:.4f}"
         )
 
     trainer.run(train_loader, max_epochs=epochs)
@@ -491,7 +412,9 @@ def model_nn_shared_station(
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=all_stations_per_batch,
         batch_size=batch_size,
+        drop_last=True,
         shuffle=True,
+        device=device,
         seed=seed,
     )
     val_loader = make_loader_from_arr(
@@ -502,7 +425,9 @@ def model_nn_shared_station(
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=all_stations_per_batch,
         batch_size=batch_size,
+        drop_last=False,
         shuffle=False,
+        device=device,
         seed=seed,
     )
     test_loader = make_loader_from_arr(
@@ -513,7 +438,9 @@ def model_nn_shared_station(
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=all_stations_per_batch,
         batch_size=batch_size,
+        drop_last=False,
         shuffle=False,
+        device=device,
         seed=seed,
     )
 
@@ -601,6 +528,7 @@ def train_gnn(
 
     model = model_fn().to(device)
     print("model on:", next(model.parameters()).device)
+    model = torch.compile(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
     def train_step(engine, batch):
@@ -622,9 +550,7 @@ def train_gnn(
             y_pred = model(batch)
             return y_pred, batch.y
 
-    train_evaluator = Engine(eval_step)
-    Loss(loss_fn).attach(train_evaluator, "loss")
-    RootMeanSquaredError().attach(train_evaluator, "rmse")
+    RunningAverage(output_transform=lambda x: x["loss"]).attach(trainer, "avg_loss")
 
     val_evaluator = Engine(eval_step)
     Loss(loss_fn).attach(val_evaluator, "loss")
@@ -632,14 +558,13 @@ def train_gnn(
 
     @trainer.on(Events.EPOCH_COMPLETED)
     def log_results(trainer):
-        train_evaluator.run(train_loader)
         val_evaluator.run(val_loader)
-        tm = train_evaluator.state.metrics
         vm = val_evaluator.state.metrics
         print(
-            f"Epoch {trainer.state.epoch:3d}  "
-            f"train_loss {tm['loss']:.4f}  train_rmse {tm['rmse']:.4f}  |  "
-            f"val_loss {vm['loss']:.4f}  val_rmse {vm['rmse']:.4f}"
+            f"Epoch {trainer.state.epoch:3d}/{trainer.state.max_epochs:<3d}"
+            f"  |  loss {trainer.state.metrics['avg_loss']:.4f}"
+            f"  |  val_loss {vm['loss']:.4f}"
+            f"  |  val_rmse {vm['rmse']:.4f}"
         )
 
     trainer.run(train_loader, max_epochs=epochs)
@@ -689,7 +614,9 @@ def model_gnn(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         batch_size=batch_size,
+        drop_last=True,
         shuffle=True,
+        device=device,
         seed=seed,
     )
     val_loader = make_graph_loader_from_arr(
@@ -700,7 +627,9 @@ def model_gnn(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         batch_size=batch_size,
+        drop_last=False,
         shuffle=False,
+        device=device,
         seed=seed,
     )
     test_loader = make_graph_loader_from_arr(
@@ -711,7 +640,9 @@ def model_gnn(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         batch_size=batch_size,
+        drop_last=False,
         shuffle=False,
+        device=device,
         seed=seed,
     )
 

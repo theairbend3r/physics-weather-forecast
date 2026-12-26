@@ -169,6 +169,7 @@ class WindowDataset(torch.utils.data.Dataset):
         input_feature_idx,
         output_feature_idx,
         all_stations_per_batch: bool,
+        device,
     ):
         x = torch.from_numpy(np.ascontiguousarray(arr)).float()
 
@@ -176,8 +177,8 @@ class WindowDataset(torch.utils.data.Dataset):
         self.forecast_len = forecast_len
         self.all_stations_per_batch = all_stations_per_batch
 
-        self.x_in = x[:, :, input_feature_idx]
-        self.x_out = x[:, :, output_feature_idx]
+        self.x_in = x[:, :, input_feature_idx].to(device)
+        self.x_out = x[:, :, output_feature_idx].to(device)
 
         self.n_windows = self.x_in.shape[1] - history_len - forecast_len + 1
         self.n_stations = self.x_in.shape[0]
@@ -232,6 +233,8 @@ def make_loader_from_arr(
     all_stations_per_batch,
     batch_size,
     shuffle,
+    drop_last,
+    device,
     seed,
 ):
     ds = WindowDataset(
@@ -241,6 +244,7 @@ def make_loader_from_arr(
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
         all_stations_per_batch=all_stations_per_batch,
+        device=device,
     )
 
     return torch.utils.data.DataLoader(
@@ -248,9 +252,10 @@ def make_loader_from_arr(
         batch_size=batch_size,
         shuffle=shuffle,
         generator=torch.Generator().manual_seed(seed) if shuffle else None,
-        num_workers=4,
-        pin_memory=True,
-        persistent_workers=True,
+        num_workers=0,
+        pin_memory=False,
+        persistent_workers=False,
+        drop_last=drop_last,
     )
 
 
@@ -263,17 +268,21 @@ class GraphDataset(torch_geometric.data.Dataset):
         forecast_len,
         input_feature_idx,
         output_feature_idx,
+        device,
     ):
         super().__init__(root=None)
+
         x = torch.from_numpy(np.ascontiguousarray(arr)).float()
 
-        self.edge_index = edge_index.long()
+        self.edge_index = (
+            torch.tensor(edge_index, dtype=torch.long).contiguous().to(device)
+        )
 
         self.history_len = history_len
         self.forecast_len = forecast_len
 
-        self.x_in = x[:, :, input_feature_idx]
-        self.x_out = x[:, :, output_feature_idx]
+        self.x_in = x[:, :, input_feature_idx].to(device)
+        self.x_out = x[:, :, output_feature_idx].to(device)
 
         self.n = self.x_in.shape[1] - history_len - forecast_len + 1
 
@@ -302,6 +311,8 @@ def make_graph_loader_from_arr(
     output_feature_idx,
     batch_size,
     shuffle,
+    drop_last,
+    device,
     seed,
 ):
     ds = GraphDataset(
@@ -311,6 +322,7 @@ def make_graph_loader_from_arr(
         forecast_len=forecast_hours,
         input_feature_idx=input_feature_idx,
         output_feature_idx=output_feature_idx,
+        device=device,
     )
 
     return torch_geometric.loader.DataLoader(
@@ -318,7 +330,8 @@ def make_graph_loader_from_arr(
         batch_size=batch_size,
         shuffle=shuffle,
         generator=torch.Generator().manual_seed(seed) if shuffle else None,
-        num_workers=4,
-        pin_memory=True,
-        persistent_workers=True,
+        num_workers=0,
+        pin_memory=False,
+        persistent_workers=False,
+        drop_last=drop_last,
     )
