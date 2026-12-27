@@ -388,7 +388,6 @@ def train_nn(
         val_evaluator.run(val_loader)
         vm = val_evaluator.state.metrics
 
-        # inside log_results, extend the print:
         print(
             f"Epoch {trainer.state.epoch:3d}/{trainer.state.max_epochs:<3d}"
             f"  |  loss {trainer.state.metrics['avg_loss']:.4f}"
@@ -545,17 +544,17 @@ class GraphNet(torch.nn.Module):
     def __init__(self, in_channels, hidden_channels, dropout):
         super().__init__()
         self.conv1 = torch_geometric.nn.GraphConv(in_channels, hidden_channels)
-        self.conv2 = torch_geometric.nn.GraphConv(hidden_channels, 1)
-
+        self.conv2 = torch_geometric.nn.GraphConv(hidden_channels, hidden_channels)
+        self.conv3 = torch_geometric.nn.GraphConv(hidden_channels, 1)
         self.drop1 = torch.nn.Dropout(dropout)
+        self.drop2 = torch.nn.Dropout(dropout)
 
     def forward(self, batch):
         x, edge_index = batch.x, batch.edge_index
         x = x.reshape(x.shape[0], -1)
-
         x = self.drop1(F.relu(self.conv1(x, edge_index)))
-        x = self.conv2(x, edge_index).squeeze(-1)
-
+        x = self.drop2(F.relu(self.conv2(x, edge_index)))
+        x = self.conv3(x, edge_index).squeeze(-1)
         return x
 
 
@@ -566,18 +565,50 @@ class GAT(torch.nn.Module):
             in_channels, hidden_channels, heads=heads, concat=True
         )
         self.conv2 = torch_geometric.nn.GATConv(
+            hidden_channels * heads, hidden_channels, heads=heads, concat=True
+        )
+        self.conv3 = torch_geometric.nn.GATConv(
             hidden_channels * heads, 1, heads=1, concat=False
         )
 
         self.drop1 = torch.nn.Dropout(dropout)
+        self.drop2 = torch.nn.Dropout(dropout)
 
     def forward(self, batch):
         x, edge_index = batch.x, batch.edge_index
         x = x.reshape(x.shape[0], -1)
 
         x = self.drop1(F.elu(self.conv1(x, edge_index)))
-        x = self.conv2(x, edge_index).squeeze(-1)
+        x = self.drop2(F.elu(self.conv2(x, edge_index)))
+        x = self.conv3(x, edge_index).squeeze(-1)
 
+        return x
+
+
+class GatedGCN(torch.nn.Module):
+    def __init__(self, in_channels, hidden_channels, dropout, edge_dim=None):
+        super().__init__()
+        self.conv1 = torch_geometric.nn.ResGatedGraphConv(
+            in_channels, hidden_channels, edge_dim=edge_dim
+        )
+        self.conv2 = torch_geometric.nn.ResGatedGraphConv(
+            hidden_channels, hidden_channels, edge_dim=edge_dim
+        )
+        self.conv3 = torch_geometric.nn.ResGatedGraphConv(
+            hidden_channels, 1, edge_dim=edge_dim
+        )
+        self.norm1 = torch.nn.LayerNorm(hidden_channels)
+        self.norm2 = torch.nn.LayerNorm(hidden_channels)
+        self.drop1 = torch.nn.Dropout(dropout)
+        self.drop2 = torch.nn.Dropout(dropout)
+
+    def forward(self, batch):
+        x, edge_index = batch.x, batch.edge_index
+        edge_attr = getattr(batch, "edge_attr", None)
+        x = x.reshape(x.shape[0], -1)
+        x = self.drop1(F.relu(self.norm1(self.conv1(x, edge_index, edge_attr))))
+        x = self.drop2(F.relu(self.norm2(self.conv2(x, edge_index, edge_attr))))
+        x = self.conv3(x, edge_index, edge_attr).squeeze(-1)
         return x
 
 
@@ -633,15 +664,21 @@ def train_gnn(
     Loss(loss_fn).attach(val_evaluator, "loss")
     RootMeanSquaredError().attach(val_evaluator, "rmse")
 
+    @trainer.on(Events.EPOCH_STARTED)
+    def _t0(e):
+        e.state.t0 = time.perf_counter()
+
     @trainer.on(Events.EPOCH_COMPLETED)
     def log_results(trainer):
         val_evaluator.run(val_loader)
         vm = val_evaluator.state.metrics
+
         print(
             f"Epoch {trainer.state.epoch:3d}/{trainer.state.max_epochs:<3d}"
             f"  |  loss {trainer.state.metrics['avg_loss']:.4f}"
             f"  |  val_loss {vm['loss']:.4f}"
             f"  |  val_rmse {vm['rmse']:.4f}"
+            f"  |  {time.perf_counter() - trainer.state.t0:.1f}s"
         )
 
     # validation: early stopping + checkpoint
@@ -697,6 +734,7 @@ def model_gnn(
     batch_size,
     epochs,
     lr,
+    patience,
     seed,
     device,
 ):
@@ -751,6 +789,7 @@ def model_gnn(
         epochs=epochs,
         lr=lr,
         weight_decay=1e-4,
+        patience=patience,
         loss_fn=torch.nn.MSELoss(),
         device=device,
         seed=seed,
