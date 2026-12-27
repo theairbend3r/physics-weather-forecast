@@ -299,7 +299,7 @@ class MLP(torch.nn.Module):
         self.head = torch.nn.Linear(h, n_output)
 
     def forward(self, x):
-        B, W, F = x.shape
+        B, num_windows, num_feat = x.shape
         x = x.reshape(B, -1)
         h = self.net(x)
         y = self.head(h)
@@ -555,6 +555,7 @@ class GraphNet(torch.nn.Module):
         x = self.drop1(F.relu(self.conv1(x, edge_index)))
         x = self.drop2(F.relu(self.conv2(x, edge_index)))
         x = self.conv3(x, edge_index).squeeze(-1)
+
         return x
 
 
@@ -609,6 +610,48 @@ class GatedGCN(torch.nn.Module):
         x = self.drop1(F.relu(self.norm1(self.conv1(x, edge_index, edge_attr))))
         x = self.drop2(F.relu(self.norm2(self.conv2(x, edge_index, edge_attr))))
         x = self.conv3(x, edge_index, edge_attr).squeeze(-1)
+
+        return x
+
+
+class GatedGCN_GRU(torch.nn.Module):
+    def __init__(
+        self, n_features, history_hours, hidden_channels, gru_hidden, dropout, edge_dim
+    ):
+        super().__init__()
+        self.gru = torch.nn.GRU(n_features, gru_hidden, batch_first=True)
+
+        self.conv1 = torch_geometric.nn.ResGatedGraphConv(
+            gru_hidden, hidden_channels, edge_dim=edge_dim
+        )
+        self.conv2 = torch_geometric.nn.ResGatedGraphConv(
+            hidden_channels, hidden_channels, edge_dim=edge_dim
+        )
+        self.conv3 = torch_geometric.nn.ResGatedGraphConv(
+            hidden_channels, 1, edge_dim=edge_dim
+        )
+
+        self.norm1 = torch.nn.LayerNorm(hidden_channels)
+        self.norm2 = torch.nn.LayerNorm(hidden_channels)
+        self.drop1 = torch.nn.Dropout(dropout)
+        self.drop2 = torch.nn.Dropout(dropout)
+
+    def forward(self, batch):
+        # x.shape [B, W, F]
+
+        x, edge_index = batch.x, batch.edge_index
+        edge_attr = getattr(batch, "edge_attr", None)
+
+        # rnn
+        h, _ = self.gru(x)
+        x = h[:, -1]  # (N, gru_hidden) node embedding
+
+        # gnn
+        x = self.drop1(F.relu(self.norm1(self.conv1(x, edge_index, edge_attr))))
+        x = self.drop2(F.relu(self.norm2(self.conv2(x, edge_index, edge_attr))))
+
+        x = self.conv3(x, edge_index, edge_attr).squeeze(-1)
+
         return x
 
 
