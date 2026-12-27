@@ -1,4 +1,5 @@
 import pyproj
+import polars as pl
 import numpy as np
 import scipy as sp
 
@@ -27,3 +28,31 @@ def create_edges(xy, method, max_km=100):
         return sorted(set(edges))
     else:
         raise ValueError("Unsupported method.")
+
+
+def calc_edge_attr(stations_df, edges, idx_to_station):
+    edge_dist_km = []
+    geod = pyproj.Geod(ellps="WGS84")
+
+    for stn_src_idx, stn_tgt_idx in edges:
+        stn_src = idx_to_station[stn_src_idx]
+        stn_tgt = idx_to_station[stn_tgt_idx]
+        lat_src, lon_src = stations_df.filter(pl.col("station_id") == stn_src)[
+            "lat", "lon"
+        ].row(0)
+
+        lat_tgt, lon_tgt = stations_df.filter(pl.col("station_id") == stn_tgt)[
+            "lat", "lon"
+        ].row(0)
+
+        _, _, dist_m = geod.inv(lon_src, lat_src, lon_tgt, lat_tgt)
+        d_km = dist_m / 1000.0
+
+        edge_dist_km.append(d_km)
+
+    edge_dist_km = np.array(edge_dist_km, dtype=np.float32)
+    sigma = np.median(edge_dist_km)
+
+    edge_attr = np.exp(-edge_dist_km / sigma).astype(np.float32).reshape(-1, 1)
+
+    return edge_dist_km, edge_attr

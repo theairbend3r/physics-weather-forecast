@@ -121,6 +121,7 @@ def _(data, pwf):
         edge_connections=[
             (data.idx_to_station[s], data.idx_to_station[t]) for s, t in data.edges
         ],
+        edge_dist_km=data.edge_dist_km,
         title="Edges",
         figsize=(10, 10),
     )
@@ -216,6 +217,46 @@ def _(mo):
     mo.md(r"""
     ### Results
     """)
+
+
+@app.cell
+def _(
+    cfg,
+    data,
+    np,
+    pwf,
+    scaler,
+    test_arr_scaled,
+    train_arr_scaled,
+    val_arr_scaled,
+):
+    r = lambda: pwf.models.model_gnn(
+        train_arr_scaled=train_arr_scaled,
+        val_arr_scaled=val_arr_scaled,
+        test_arr_scaled=test_arr_scaled,
+        history_hours=cfg.history_hours,
+        forecast_hours=cfg.forecast_hours,
+        input_features=data.features,
+        output_feature=cfg.output_feature,
+        feature_to_idx=data.feature_to_idx,
+        scaler=scaler,
+        model_name="gated_gcn",
+        model_fn=lambda: pwf.models.GatedGCN(
+            in_channels=cfg.history_hours * len(data.features),
+            hidden_channels=128,
+            dropout=0.3,
+            edge_dim=None,
+        ),
+        edge_index=np.array(data.edges).T,
+        batch_size=2048,
+        epochs=100,
+        lr=3e-4,
+        patience=10,
+        seed=cfg.seed,
+        device=cfg.device,
+    )
+
+    print(r())
 
 
 @app.cell

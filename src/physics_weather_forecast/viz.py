@@ -70,6 +70,7 @@ def plot_stations_on_map_nl(
 def plot_stations_as_graph(
     stations_df: pl.DataFrame,
     edge_connections: None | list[tuple[int, int]],
+    edge_dist_km: None | list[float],
     title,
     figsize,
 ):
@@ -77,7 +78,7 @@ def plot_stations_as_graph(
 
     segments = []
     if edge_connections is not None:
-        for ei in edge_connections:
+        for i, ei in enumerate(edge_connections):
             src, tgt = ei[0], ei[1]
             src_details = stations_df.filter(pl.col("station_id") == src)
             x_src, y_src = (
@@ -91,6 +92,18 @@ def plot_stations_as_graph(
             )
 
             segments.append([(x_src, y_src), (x_tgt, y_tgt)])
+
+            if edge_dist_km is not None:
+                xm, ym = (x_src + x_tgt) / 2, (y_src + y_tgt) / 2
+                ax.annotate(
+                    f"{edge_dist_km[i]:.0f} km",
+                    (xm, ym),
+                    ha="center",
+                    va="bottom",
+                    fontsize=6,
+                    color="#555555",
+                    zorder=3,
+                )
         ax.add_collection(
             LineCollection(segments, colors="#999999", linewidths=0.8, zorder=1)
         )

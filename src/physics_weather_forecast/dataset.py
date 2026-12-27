@@ -19,6 +19,8 @@ class WeatherData:
     station_to_idx: dict[int, int]
     idx_to_station: dict[int, int]
     edges: list[tuple[int, int]]
+    edge_dist_km: list[float]  # corresponds to edges
+    edge_attr: np.ndarray  # scaled version of edge_dist_km for gnns
 
 
 def load_weather_data(
@@ -106,6 +108,12 @@ def load_weather_data(
         max_km=max_km,
     )
 
+    edge_dist_km, edge_attr = pwf.graph.calc_edge_attr(
+        stations_df, edges, idx_to_station
+    )
+
+    assert edge_attr.shape == (len(edges), 1)
+
     return WeatherData(
         weather_df=weather_df,
         stations_df=stations_df,
@@ -115,6 +123,8 @@ def load_weather_data(
         station_to_idx=station_to_idx,
         idx_to_station=idx_to_station,
         edges=edges,
+        edge_dist_km=edge_dist_km.tolist(),
+        edge_attr=edge_attr,
     )
 
 
@@ -295,6 +305,7 @@ class GraphDataset(torch_geometric.data.Dataset):
         self,
         arr,
         edge_index,
+        edge_attr,
         history_len,
         forecast_len,
         input_feature_idx,
@@ -305,6 +316,9 @@ class GraphDataset(torch_geometric.data.Dataset):
         x = torch.from_numpy(np.ascontiguousarray(arr)).float()
 
         self.edge_index = torch.tensor(edge_index, dtype=torch.long).contiguous()
+        self.edge_attr = torch.tensor(edge_attr).contiguous()
+
+        assert self.edge_attr.shape == (self.edge_index.shape[1], 1)
 
         self.history_len = history_len
         self.forecast_len = forecast_len
@@ -326,14 +340,16 @@ class GraphDataset(torch_geometric.data.Dataset):
 
         return torch_geometric.data.Data(
             x=x,
-            edge_index=self.edge_index,
             y=y,
+            edge_index=self.edge_index,
+            edge_attr=self.edge_attr,
         )
 
 
 def make_graph_loader_from_arr(
     arr,
     edge_index,
+    edge_attr,
     history_hours,
     forecast_hours,
     input_feature_idx,
@@ -341,12 +357,12 @@ def make_graph_loader_from_arr(
     batch_size,
     shuffle,
     drop_last,
-    device,
     seed,
 ):
     ds = GraphDataset(
         arr=arr,
         edge_index=edge_index,
+        edge_attr=edge_attr,
         history_len=history_hours,
         forecast_len=forecast_hours,
         input_feature_idx=input_feature_idx,
@@ -359,7 +375,7 @@ def make_graph_loader_from_arr(
         shuffle=shuffle,
         generator=torch.Generator().manual_seed(seed) if shuffle else None,
         drop_last=drop_last,
-        num_workers=4,
-        pin_memory=True,
-        persistent_workers=True,
+        num_workers=0,
+        # pin_memory=True,
+        # persistent_workers=True,
     )
