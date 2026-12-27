@@ -731,6 +731,7 @@ def model_gnn(
     model_name,
     model_fn,
     edge_index,
+    edge_attr: None | np.ndarray,
     batch_size,
     epochs,
     lr,
@@ -745,6 +746,7 @@ def model_gnn(
     train_loader = make_graph_loader_from_arr(
         arr=train_arr_scaled,
         edge_index=edge_index,
+        edge_attr=edge_attr,
         history_hours=history_hours,
         forecast_hours=forecast_hours,
         input_feature_idx=input_feature_idx,
@@ -752,12 +754,12 @@ def model_gnn(
         batch_size=batch_size,
         drop_last=True,
         shuffle=True,
-        device=device,
         seed=seed,
     )
     val_loader = make_graph_loader_from_arr(
         arr=val_arr_scaled,
         edge_index=edge_index,
+        edge_attr=edge_attr,
         history_hours=history_hours,
         forecast_hours=forecast_hours,
         input_feature_idx=input_feature_idx,
@@ -765,12 +767,12 @@ def model_gnn(
         batch_size=batch_size,
         drop_last=False,
         shuffle=False,
-        device=device,
         seed=seed,
     )
     test_loader = make_graph_loader_from_arr(
         arr=test_arr_scaled,
         edge_index=edge_index,
+        edge_attr=edge_attr,
         history_hours=history_hours,
         forecast_hours=forecast_hours,
         input_feature_idx=input_feature_idx,
@@ -778,7 +780,6 @@ def model_gnn(
         batch_size=batch_size,
         drop_last=False,
         shuffle=False,
-        device=device,
         seed=seed,
     )
 
