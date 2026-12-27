@@ -316,9 +316,12 @@ class GraphDataset(torch_geometric.data.Dataset):
         x = torch.from_numpy(np.ascontiguousarray(arr)).float()
 
         self.edge_index = torch.tensor(edge_index, dtype=torch.long).contiguous()
-        self.edge_attr = torch.tensor(edge_attr).contiguous()
 
-        assert self.edge_attr.shape == (self.edge_index.shape[1], 1)
+        if edge_attr is not None:
+            self.edge_attr = torch.tensor(edge_attr).contiguous()
+            assert self.edge_attr.shape == (self.edge_index.shape[1], 1)
+        else:
+            self.edge_attr = None
 
         self.history_len = history_len
         self.forecast_len = forecast_len
