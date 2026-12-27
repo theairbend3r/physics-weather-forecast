@@ -122,7 +122,7 @@ def _(data, pwf):
             (data.idx_to_station[s], data.idx_to_station[t]) for s, t in data.edges
         ],
         edge_dist_km=data.edge_dist_km,
-        title="Edges",
+        title="Edges and Haversine Distances",
         figsize=(10, 10),
     )
 
