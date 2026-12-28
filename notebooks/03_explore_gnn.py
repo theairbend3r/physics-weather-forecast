@@ -135,6 +135,7 @@ def _(idx_to_station, pwf, stations_df):
     pwf.viz.plot_stations_as_graph(
         stations_df=stations_df,
         edge_connections=[(idx_to_station[s], idx_to_station[t]) for s, t in edges],
+        edge_dist_km=None,
         title="Edges",
         figsize=(10, 10),
     )
