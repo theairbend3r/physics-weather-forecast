@@ -32,6 +32,10 @@ class Scaler:
         self._check_fitted()
         return arr * self.std_ + self.mean_
 
+    def inverse_transform_1d(self, arr: np.ndarray, feature_idx: int) -> np.ndarray:
+        self._check_fitted()
+        return arr * self.std_[feature_idx] + self.mean_[feature_idx]
+
     def _check_fitted(self):
         if self.mean_ is None:
             raise RuntimeError(

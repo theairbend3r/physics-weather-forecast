@@ -19,6 +19,7 @@ from ignite.engine import (
 
 
 from physics_weather_forecast.utils import seed_everything
+from physics_weather_forecast.preprocess import Scaler
 from physics_weather_forecast.results import Result
 from physics_weather_forecast.dataset import (
     make_loader_from_arr,
@@ -77,6 +78,7 @@ def model_persistence_per_station(
     std = scaler.std_[output_feature_idx]
 
     rmses = {}
+    y_test_true = y_test_pred = None
     for name, arr in [
         ("train", train_arr_scaled),
         ("val", val_arr_scaled),
@@ -100,14 +102,23 @@ def model_persistence_per_station(
         rmses[f"{name}_rmse"] = float(
             sk.metrics.root_mean_squared_error(y_true, y_pred) * std
         )
+        if name == "test":
+            y_test_true = y_true.astype(np.float32)
+            y_test_pred = y_pred.astype(np.float32)
 
     return asdict(
         Result(
             model="persistence",
             model_type="per_station",
+            history_hours=history_hours,
+            forecast_hours=forecast_hours,
             input_features=",".join(input_features),
             output_feature=output_feature,
-            **rmses,
+            train_rmse=rmses["train_rmse"],
+            val_rmse=rmses["val_rmse"],
+            test_rmse=rmses["test_rmse"],
+            y_test_true=scaler.inverse_transform_1d(y_test_true, output_feature_idx),
+            y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
     )
 
@@ -193,11 +204,17 @@ def model_ml_per_station(
         Result(
             model=model_name,
             model_type="per_station",
+            history_hours=history_hours,
+            forecast_hours=forecast_hours,
             input_features=",".join(input_features),
             output_feature=output_feature,
             train_rmse=train_rmse,
             val_rmse=val_rmse,
             test_rmse=test_rmse,
+            y_test_true=scaler.inverse_transform_1d(
+                y_test, output_feature_idx
+            ).flatten(),
+            y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
     )
 
@@ -270,11 +287,15 @@ def model_ml_shared_station(
         Result(
             model=model_name,
             model_type="shared_station",
+            history_hours=history_hours,
+            forecast_hours=forecast_hours,
             input_features=",".join(input_features),
             output_feature=output_feature,
             train_rmse=sk.metrics.root_mean_squared_error(y_train, y_train_pred) * std,
             val_rmse=sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std,
             test_rmse=sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std,
+            y_test_true=scaler.inverse_transform_1d(y_test, output_feature_idx),
+            y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
     )
 
@@ -508,11 +529,15 @@ def model_nn_shared_station(
         Result(
             model=model_name,
             model_type="shared_station",
+            history_hours=history_hours,
+            forecast_hours=forecast_hours,
             input_features=",".join(input_features),
             output_feature=output_feature,
             train_rmse=train_rmse,
             val_rmse=val_rmse,
             test_rmse=test_rmse,
+            y_test_true=scaler.inverse_transform_1d(y_test, output_feature_idx),
+            y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
     )
 
@@ -586,7 +611,7 @@ class GAT(torch.nn.Module):
         return x
 
 
-class GatedGCN(torch.nn.Module):
+class GatedGraphConv(torch.nn.Module):
     def __init__(self, in_channels, hidden_channels, dropout, edge_dim=None):
         super().__init__()
         self.conv1 = torch_geometric.nn.ResGatedGraphConv(
@@ -614,7 +639,7 @@ class GatedGCN(torch.nn.Module):
         return x
 
 
-class GatedGCN_GRU(torch.nn.Module):
+class GatedGraphConv_GRU(torch.nn.Module):
     def __init__(
         self, n_features, history_hours, hidden_channels, gru_hidden, dropout, edge_dim
     ):
@@ -851,10 +876,14 @@ def model_gnn(
         Result(
             model=model_name,
             model_type="shared_station",
+            history_hours=history_hours,
+            forecast_hours=forecast_hours,
             input_features=",".join(input_features),
             output_feature=output_feature,
             train_rmse=train_rmse,
             val_rmse=val_rmse,
             test_rmse=test_rmse,
+            y_test_true=scaler.inverse_transform_1d(y_test, output_feature_idx),
+            y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
     )
