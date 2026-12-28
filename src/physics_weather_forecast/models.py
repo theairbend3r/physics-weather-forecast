@@ -194,11 +194,15 @@ def model_ml_per_station(
     y_val_pred = np.concatenate(y_val_pred)
     y_test_pred = np.concatenate(y_test_pred)
 
-    train_rmse = (
+    train_rmse = float(
         sk.metrics.root_mean_squared_error(y_train.flatten(), y_train_pred) * std
     )
-    val_rmse = sk.metrics.root_mean_squared_error(y_val.flatten(), y_val_pred) * std
-    test_rmse = sk.metrics.root_mean_squared_error(y_test.flatten(), y_test_pred) * std
+    val_rmse = float(
+        sk.metrics.root_mean_squared_error(y_val.flatten(), y_val_pred) * std
+    )
+    test_rmse = float(
+        sk.metrics.root_mean_squared_error(y_test.flatten(), y_test_pred) * std
+    )
 
     return asdict(
         Result(
@@ -283,6 +287,10 @@ def model_ml_shared_station(
     y_val_pred = model.predict(x_val)
     y_test_pred = model.predict(x_test)
 
+    train_rmse = float(sk.metrics.root_mean_squared_error(y_train, y_train_pred) * std)
+    val_rmse = float(sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std)
+    test_rmse = float(sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std)
+
     return asdict(
         Result(
             model=model_name,
@@ -291,9 +299,9 @@ def model_ml_shared_station(
             forecast_hours=forecast_hours,
             input_features=",".join(input_features),
             output_feature=output_feature,
-            train_rmse=sk.metrics.root_mean_squared_error(y_train, y_train_pred) * std,
-            val_rmse=sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std,
-            test_rmse=sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std,
+            train_rmse=train_rmse,
+            val_rmse=val_rmse,
+            test_rmse=test_rmse,
             y_test_true=scaler.inverse_transform_1d(y_test, output_feature_idx),
             y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
@@ -429,7 +437,7 @@ def train_nn(
 
     es = EarlyStopping(
         patience=patience,
-        score_function=lambda engine: round(-engine.state.metrics["rmse"], 3),
+        score_function=lambda engine: round(-engine.state.metrics["rmse"], 4),
         trainer=trainer,
     )
     val_evaluator.add_event_handler(Events.EPOCH_COMPLETED, es)
@@ -521,9 +529,9 @@ def model_nn_shared_station(
     y_val, y_val_pred = predict(model, val_loader, device)
     y_test, y_test_pred = predict(model, test_loader, device)
 
-    train_rmse = sk.metrics.root_mean_squared_error(y_train, y_train_pred) * std
-    val_rmse = sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std
-    test_rmse = sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std
+    train_rmse = float(sk.metrics.root_mean_squared_error(y_train, y_train_pred) * std)
+    val_rmse = float(sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std)
+    test_rmse = float(sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std)
 
     return asdict(
         Result(
@@ -761,7 +769,7 @@ def train_gnn(
 
     es = EarlyStopping(
         patience=patience,
-        score_function=lambda engine: round(-engine.state.metrics["rmse"], 3),
+        score_function=lambda engine: round(-engine.state.metrics["rmse"], 4),
         trainer=trainer,
     )
     val_evaluator.add_event_handler(Events.EPOCH_COMPLETED, es)
@@ -868,9 +876,9 @@ def model_gnn(
     y_val, y_val_pred = predict_gnn(model, val_loader, device)
     y_test, y_test_pred = predict_gnn(model, test_loader, device)
 
-    train_rmse = sk.metrics.root_mean_squared_error(y_train, y_train_pred) * std
-    val_rmse = sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std
-    test_rmse = sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std
+    train_rmse = float(sk.metrics.root_mean_squared_error(y_train, y_train_pred) * std)
+    val_rmse = float(sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std)
+    test_rmse = float(sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std)
 
     return asdict(
         Result(
