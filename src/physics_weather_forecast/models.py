@@ -620,72 +620,124 @@ class GAT(torch.nn.Module):
 
 
 class GatedGraphConv(torch.nn.Module):
-    def __init__(self, in_channels, hidden_channels, dropout, edge_dim=None):
+    def __init__(self, in_channels, hidden_channels, dropout, edge_dim: int | None):
         super().__init__()
-        self.conv1 = torch_geometric.nn.ResGatedGraphConv(
-            in_channels, hidden_channels, edge_dim=edge_dim
+        self.node_embed = torch.nn.Linear(in_channels, hidden_channels)
+        self.edge_embed = (
+            torch.nn.Linear(edge_dim, hidden_channels) if edge_dim else None
         )
-        self.conv2 = torch_geometric.nn.ResGatedGraphConv(
-            hidden_channels, hidden_channels, edge_dim=edge_dim
+
+        self.convs = torch.nn.ModuleList(
+            [
+                torch_geometric.nn.ResGatedGraphConv(
+                    hidden_channels,
+                    hidden_channels,
+                    edge_dim=hidden_channels if edge_dim else None,
+                )
+                for _ in range(4)
+            ]
         )
-        self.conv3 = torch_geometric.nn.ResGatedGraphConv(
-            hidden_channels, 1, edge_dim=edge_dim
+        self.norms = torch.nn.ModuleList(
+            [torch.nn.BatchNorm1d(hidden_channels) for _ in range(4)]
         )
-        self.norm1 = torch.nn.LayerNorm(hidden_channels)
-        self.norm2 = torch.nn.LayerNorm(hidden_channels)
-        self.drop1 = torch.nn.Dropout(dropout)
-        self.drop2 = torch.nn.Dropout(dropout)
+
+        self.head = torch.nn.Sequential(
+            torch.nn.Linear(hidden_channels, hidden_channels),
+            torch.nn.ReLU(),
+            torch.nn.Dropout(dropout),
+            torch.nn.Linear(hidden_channels, 1),
+        )
 
     def forward(self, batch):
         x, edge_index = batch.x, batch.edge_index
         edge_attr = getattr(batch, "edge_attr", None)
-        x = x.reshape(x.shape[0], -1)
-        x = self.drop1(F.relu(self.norm1(self.conv1(x, edge_index, edge_attr))))
-        x = self.drop2(F.relu(self.norm2(self.conv2(x, edge_index, edge_attr))))
-        x = self.conv3(x, edge_index, edge_attr).squeeze(-1)
 
-        return x
+        assert (edge_attr is not None) == (self.edge_embed is not None), (
+            "edge_attr from dataloader does not match edge_dim from the model."
+        )
+
+        if self.edge_embed is not None:
+            edge_attr = self.edge_embed(edge_attr)
+
+        x = x.reshape(x.shape[0], -1)
+        x = self.node_embed(x)
+
+        for conv, norm in zip(self.convs, self.norms):
+            x = F.relu(norm(conv(x, edge_index, edge_attr)))
+
+        y = self.head(x).squeeze(-1)
+
+        return y
 
 
 class GatedGraphConv_GRU(torch.nn.Module):
     def __init__(
-        self, n_features, history_hours, hidden_channels, gru_hidden, dropout, edge_dim
+        self,
+        n_features,
+        history_hours,
+        hidden_channels,
+        gru_hidden,
+        dropout,
+        edge_dim: int | None,
     ):
         super().__init__()
-        self.gru = torch.nn.GRU(n_features, gru_hidden, batch_first=True)
+        self.gru = torch.nn.GRU(
+            n_features, gru_hidden, batch_first=True, bidirectional=True
+        )
+        gru_out = gru_hidden * 2
 
-        self.conv1 = torch_geometric.nn.ResGatedGraphConv(
-            gru_hidden, hidden_channels, edge_dim=edge_dim
-        )
-        self.conv2 = torch_geometric.nn.ResGatedGraphConv(
-            hidden_channels, hidden_channels, edge_dim=edge_dim
-        )
-        self.conv3 = torch_geometric.nn.ResGatedGraphConv(
-            hidden_channels, 1, edge_dim=edge_dim
+        self.edge_embed = (
+            torch.nn.Linear(edge_dim, hidden_channels) if edge_dim else None
         )
 
-        self.norm1 = torch.nn.LayerNorm(hidden_channels)
-        self.norm2 = torch.nn.LayerNorm(hidden_channels)
-        self.drop1 = torch.nn.Dropout(dropout)
-        self.drop2 = torch.nn.Dropout(dropout)
+        self.convs = torch.nn.ModuleList()
+        self.convs.append(
+            torch_geometric.nn.ResGatedGraphConv(
+                gru_out,
+                hidden_channels,
+                edge_dim=hidden_channels if edge_dim else None,
+            )
+        )
+        for _ in range(3):
+            self.convs.append(
+                torch_geometric.nn.ResGatedGraphConv(
+                    hidden_channels,
+                    hidden_channels,
+                    edge_dim=hidden_channels if edge_dim else None,
+                )
+            )
+
+        self.norms = torch.nn.ModuleList(
+            [torch.nn.BatchNorm1d(hidden_channels) for _ in range(4)]
+        )
+
+        self.head = torch.nn.Sequential(
+            torch.nn.Linear(hidden_channels, hidden_channels),
+            torch.nn.ReLU(),
+            torch.nn.Dropout(dropout),
+            torch.nn.Linear(hidden_channels, 1),
+        )
 
     def forward(self, batch):
-        # x.shape [B, W, F]
-
         x, edge_index = batch.x, batch.edge_index
         edge_attr = getattr(batch, "edge_attr", None)
 
-        # rnn
+        assert (edge_attr is not None) == (self.edge_embed is not None), (
+            "edge_attr from dataloader does not match edge_dim from the model."
+        )
+
+        if self.edge_embed is not None:
+            edge_attr = self.edge_embed(edge_attr)
+
         h, _ = self.gru(x)
-        x = h[:, -1]  # (N, gru_hidden) node embedding
+        x = h[:, -1]  # (N, gru_hidden)
 
-        # gnn
-        x = self.drop1(F.relu(self.norm1(self.conv1(x, edge_index, edge_attr))))
-        x = self.drop2(F.relu(self.norm2(self.conv2(x, edge_index, edge_attr))))
+        for conv, norm in zip(self.convs, self.norms):
+            x = F.relu(norm(conv(x, edge_index, edge_attr)))
 
-        x = self.conv3(x, edge_index, edge_attr).squeeze(-1)
+        y = self.head(x).squeeze(-1)
 
-        return x
+        return y
 
 
 def train_gnn(
