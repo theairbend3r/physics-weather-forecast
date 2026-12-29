@@ -432,6 +432,8 @@ for i, fn in enumerate(experiments, start=1):
         in [
             "model",
             "model_type",
+            "history_hours",
+            "forecast_hours",
             "input_features",
             "output_feature",
             "train_rmse",
