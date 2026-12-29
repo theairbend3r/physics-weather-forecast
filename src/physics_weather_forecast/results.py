@@ -8,6 +8,7 @@ import sklearn as sk
 @dataclass(frozen=True)
 class Result:
     model: str
+    num_params: int | None
     model_type: Literal["shared_station", "per_station"]
     history_hours: int
     forecast_hours: int

@@ -19,7 +19,6 @@ from ignite.engine import (
 
 
 from physics_weather_forecast.utils import seed_everything
-from physics_weather_forecast.preprocess import Scaler
 from physics_weather_forecast.results import Result
 from physics_weather_forecast.dataset import (
     make_loader_from_arr,
@@ -106,9 +105,10 @@ def model_persistence_per_station(
             y_test_true = y_true.astype(np.float32)
             y_test_pred = y_pred.astype(np.float32)
 
-    return asdict(
+    result = asdict(
         Result(
             model="persistence",
+            num_params=None,
             model_type="per_station",
             history_hours=history_hours,
             forecast_hours=forecast_hours,
@@ -121,6 +121,8 @@ def model_persistence_per_station(
             y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
     )
+
+    return result, None
 
 
 def model_ml_per_station(
@@ -204,10 +206,11 @@ def model_ml_per_station(
         sk.metrics.root_mean_squared_error(y_test.flatten(), y_test_pred) * std
     )
 
-    return asdict(
+    result = asdict(
         Result(
             model=model_name,
             model_type="per_station",
+            num_params=None,
             history_hours=history_hours,
             forecast_hours=forecast_hours,
             input_features=",".join(input_features),
@@ -221,6 +224,8 @@ def model_ml_per_station(
             y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
     )
+
+    return result, None
 
 
 def model_ml_shared_station(
@@ -291,10 +296,11 @@ def model_ml_shared_station(
     val_rmse = float(sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std)
     test_rmse = float(sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std)
 
-    return asdict(
+    result = asdict(
         Result(
             model=model_name,
             model_type="shared_station",
+            num_params=None,
             history_hours=history_hours,
             forecast_hours=forecast_hours,
             input_features=",".join(input_features),
@@ -306,6 +312,8 @@ def model_ml_shared_station(
             y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
     )
+
+    return result, None
 
 
 class MLP(torch.nn.Module):
@@ -374,7 +382,8 @@ def train_nn(
 
     model = model_fn().to(device)
     print("model on:", next(model.parameters()).device)
-    model = torch.compile(model)
+    # model = torch.compile(model)
+    model.compile()
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
@@ -533,10 +542,11 @@ def model_nn_shared_station(
     val_rmse = float(sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std)
     test_rmse = float(sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std)
 
-    return asdict(
+    result = asdict(
         Result(
             model=model_name,
             model_type="shared_station",
+            num_params=sum(p.numel() for p in model.parameters() if p.requires_grad),
             history_hours=history_hours,
             forecast_hours=forecast_hours,
             input_features=",".join(input_features),
@@ -548,6 +558,8 @@ def model_nn_shared_station(
             y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
     )
+
+    return result, None
 
 
 # ========= GNN ==============
@@ -756,7 +768,8 @@ def train_gnn(
 
     model = model_fn().to(device)
     print("model on:", next(model.parameters()).device)
-    model = torch.compile(model)
+    # model = torch.compile(model)
+    model.compile()
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
@@ -932,9 +945,10 @@ def model_gnn(
     val_rmse = float(sk.metrics.root_mean_squared_error(y_val, y_val_pred) * std)
     test_rmse = float(sk.metrics.root_mean_squared_error(y_test, y_test_pred) * std)
 
-    return asdict(
+    result = asdict(
         Result(
             model=model_name,
+            num_params=sum(p.numel() for p in model.parameters() if p.requires_grad),
             model_type="shared_station",
             history_hours=history_hours,
             forecast_hours=forecast_hours,
@@ -947,3 +961,17 @@ def model_gnn(
             y_test_pred=scaler.inverse_transform_1d(y_test_pred, output_feature_idx),
         )
     )
+
+    model_details = {
+        "model": model,
+        "scaler": scaler,
+        "history_hours": history_hours,
+        "forecast_hours": forecast_hours,
+        "input_features": list(input_features),
+        "output_feature": output_feature,
+        "feature_to_idx": feature_to_idx,
+        "edge_index": edge_index,
+        "edge_attr": edge_attr,
+    }
+
+    return result, model_details
