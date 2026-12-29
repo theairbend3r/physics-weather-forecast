@@ -1,3 +1,4 @@
+import datetime
 import numpy as np
 import polars as pl
 import cartopy as cpy
@@ -220,5 +221,51 @@ def visualise_feature_scaling(
         ax.tick_params(axis="x", rotation=45)
 
     plt.suptitle("Scaled Features")
+
+    return fig
+
+
+def humanize_timedelta(td: datetime.timedelta) -> str:
+    total = int(td.total_seconds())
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    months, days = divmod(days, 30)
+    parts = []
+    if months:
+        parts.append(f"{months} months")
+    if days:
+        parts.append(f"{days} days")
+    if hours:
+        parts.append(f"{hours} hours")
+    return " and ".join(parts) if parts else "0 hours"
+
+
+def plot_predictions(
+    station_ids: list[int], history_hours: int, forecast_hours: int, plot_df, ncols: int
+):
+    n = len(station_ids)
+    nrows = int(np.ceil(n / ncols))
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(6 * ncols, 4 * nrows), constrained_layout=True
+    )
+    axes = np.atleast_1d(axes).ravel()
+
+    tmin, tmax = plot_df["datetime"].min(), plot_df["datetime"].max()
+    span = humanize_timedelta(tmax - tmin)
+    fig.suptitle(
+        f"Data: targets {tmin} to {tmax} ({span})\nHistory {history_hours}h, Forecast +{forecast_hours}h",
+        fontsize=20,
+    )
+
+    for ax, station_id in zip(axes, station_ids):
+        d = plot_df.filter(pl.col("station_id") == station_id).sort("datetime")
+        ax.plot(d["datetime"], d["temp_c"], marker="o", label="true")
+        ax.plot(d["datetime"], d["temp_c_pred"], marker="x", label="forecast")
+        ax.set_title(f"station {station_id}")
+        ax.legend()
+        ax.tick_params(axis="x", rotation=45)
+
+    for ax in axes[n:]:
+        ax.axis("off")
 
     return fig
