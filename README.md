@@ -6,7 +6,7 @@ classical baselines to spatio-temporal graph neural networks.
 <!-- ![edges](./assets/edges.png) -->
 
 <p align="center">
-  <img src="./assets/edges.png" alt="plot" width="300"/>
+  <img src="./assets/edges.png" alt="plot" width="600"/>
 </p>
 
 ## Problem
