@@ -446,9 +446,11 @@ def train_nn(
 
     es = EarlyStopping(
         patience=patience,
-        score_function=lambda engine: round(-engine.state.metrics["rmse"], 4),
+        score_function=lambda engine: -engine.state.metrics["rmse"],
+        min_delta=1e-4,
         trainer=trainer,
     )
+
     val_evaluator.add_event_handler(Events.EPOCH_COMPLETED, es)
 
     # train model
@@ -646,11 +648,11 @@ class GatedGraphConv(torch.nn.Module):
                     hidden_channels,
                     edge_dim=hidden_channels if edge_dim else None,
                 )
-                for _ in range(4)
+                for _ in range(3)
             ]
         )
         self.norms = torch.nn.ModuleList(
-            [torch.nn.BatchNorm1d(hidden_channels) for _ in range(4)]
+            [torch.nn.BatchNorm1d(hidden_channels) for _ in range(3)]
         )
 
         self.head = torch.nn.Sequential(
@@ -687,67 +689,170 @@ class GatedGraphConv_GRU(torch.nn.Module):
         self,
         n_features,
         history_hours,
-        hidden_channels,
+        gru_layers,
         gru_hidden,
+        hidden_channels,
         dropout,
         edge_dim: int | None,
     ):
         super().__init__()
-        self.gru = torch.nn.GRU(
-            n_features, gru_hidden, batch_first=True, bidirectional=True
+        self.node_embed = torch.nn.GRU(
+            input_size=n_features,
+            hidden_size=gru_hidden,
+            num_layers=gru_layers,
+            batch_first=True,
+            dropout=dropout if gru_layers > 1 else 0.0,
         )
-        gru_out = gru_hidden * 2
+
+        self.fuse = torch.nn.Linear(
+            n_features * history_hours + gru_hidden, hidden_channels
+        )
 
         self.edge_embed = (
             torch.nn.Linear(edge_dim, hidden_channels) if edge_dim else None
         )
 
-        self.convs = torch.nn.ModuleList()
-        self.convs.append(
+        self.convs = torch.nn.ModuleList(
             torch_geometric.nn.ResGatedGraphConv(
-                gru_out,
+                hidden_channels,
                 hidden_channels,
                 edge_dim=hidden_channels if edge_dim else None,
             )
+            for _ in range(3)
         )
-        for _ in range(3):
-            self.convs.append(
-                torch_geometric.nn.ResGatedGraphConv(
-                    hidden_channels,
-                    hidden_channels,
-                    edge_dim=hidden_channels if edge_dim else None,
-                )
-            )
 
         self.norms = torch.nn.ModuleList(
-            [torch.nn.BatchNorm1d(hidden_channels) for _ in range(4)]
+            [torch.nn.LayerNorm(hidden_channels) for _ in range(3)]
         )
+
+        self.drop = torch.nn.Dropout(dropout)
 
         self.head = torch.nn.Sequential(
             torch.nn.Linear(hidden_channels, hidden_channels),
-            torch.nn.ReLU(),
+            torch.nn.LayerNorm(hidden_channels),
+            torch.nn.GELU(),
             torch.nn.Dropout(dropout),
             torch.nn.Linear(hidden_channels, 1),
         )
 
+        # decay for time = exp(log_decay)
+        self.log_decay = torch.nn.Parameter(torch.tensor(-1.0))
+
     def forward(self, batch):
-        x, edge_index = batch.x, batch.edge_index
+        x_raw, edge_index = batch.x, batch.edge_index
         edge_attr = getattr(batch, "edge_attr", None)
 
         assert (edge_attr is not None) == (self.edge_embed is not None), (
             "edge_attr from dataloader does not match edge_dim from the model."
         )
-
         if self.edge_embed is not None:
             edge_attr = self.edge_embed(edge_attr)
 
-        h, _ = self.gru(x)
-        x = h[:, -1]  # (N, gru_hidden)
+        x, _ = self.node_embed(x_raw)  # [N, L, hidden]
+
+        T = x.shape[1]
+        t = torch.arange(T, device=x.device, dtype=x.dtype)
+        w = torch.exp(-torch.exp(self.log_decay) * (T - 1 - t))
+        w = w / w.sum()
+        x = (x * w.view(1, T, 1)).sum(dim=1)  # (N, gru_hidden)
+        # x = h[:, -1]
+
+        x = self.fuse(torch.cat([x_raw.reshape(x_raw.shape[0], -1), x], dim=-1))
 
         for conv, norm in zip(self.convs, self.norms):
-            x = F.relu(norm(conv(x, edge_index, edge_attr)))
+            x = self.drop(F.gelu(norm(conv(x, edge_index, edge_attr))))
 
         y = self.head(x).squeeze(-1)
+
+        return y
+
+
+class GatedGraphConv_GRU_Interleaved(torch.nn.Module):
+    def __init__(
+        self,
+        n_features,
+        history_hours,
+        gru_layers,
+        gru_hidden,
+        hidden_channels,
+        dropout,
+        edge_dim: int | None,
+    ):
+        super().__init__()
+        self.in_proj = torch.nn.Linear(n_features, hidden_channels)
+        self.edge_embed = (
+            torch.nn.Linear(edge_dim, hidden_channels) if edge_dim else None
+        )
+
+        # shared across all timesteps
+        self.convs = torch.nn.ModuleList(
+            torch_geometric.nn.ResGatedGraphConv(
+                hidden_channels,
+                hidden_channels,
+                edge_dim=hidden_channels if edge_dim else None,
+            )
+            for _ in range(3)
+        )
+        self.norms = torch.nn.ModuleList(
+            [torch.nn.LayerNorm(hidden_channels) for _ in range(3)]
+        )
+        self.drop = torch.nn.Dropout(dropout)
+
+        self.gru = torch.nn.GRU(
+            hidden_channels,
+            gru_hidden,
+            num_layers=gru_layers,
+            batch_first=True,
+            dropout=dropout if gru_layers > 1 else 0.0,
+        )
+
+        self.fuse = torch.nn.Linear(
+            n_features * history_hours + gru_hidden, hidden_channels
+        )
+
+        self.head = torch.nn.Sequential(
+            torch.nn.Linear(hidden_channels, hidden_channels),
+            torch.nn.LayerNorm(hidden_channels),
+            torch.nn.GELU(),
+            torch.nn.Dropout(dropout),
+            torch.nn.Linear(hidden_channels, 1),
+        )
+
+        # decay for time = exp(log_decay)
+        self.log_decay = torch.nn.Parameter(torch.tensor(-1.0))
+
+    def forward(self, batch):
+        x_raw, edge_index = batch.x, batch.edge_index  # (N, T, F)
+        edge_attr = getattr(batch, "edge_attr", None)
+
+        assert (edge_attr is not None) == (self.edge_embed is not None)
+        if self.edge_embed is not None:
+            edge_attr = self.edge_embed(edge_attr)  # (E, hidden)
+
+        N, T, _ = x_raw.shape
+        z = self.in_proj(x_raw)  # (N, T, hidden)
+
+        # gnn on every timestep
+        outs = []
+        for t in range(T):
+            h = z[:, t]  # (N, hidden)
+            for conv, norm in zip(self.convs, self.norms):
+                h = self.drop(F.gelu(norm(conv(h, edge_index, edge_attr))))
+            outs.append(h)
+        z = torch.stack(outs, dim=1)  # (N, T, hidden)
+
+        # temporal: GRU over GNN outputs
+        z, _ = self.gru(z)  # (N, T, gru_hidden)
+
+        w_t = torch.arange(T, device=z.device, dtype=z.dtype)
+        w = torch.exp(-torch.exp(self.log_decay) * (T - 1 - w_t))
+        w = w / w.sum()
+        z = (z * w.view(1, T, 1)).sum(dim=1)  # (N, gru_hidden)
+
+        # keep full raw history available
+        z = self.fuse(torch.cat([x_raw.reshape(N, -1), z], dim=-1))
+
+        y = self.head(z).squeeze(-1)  # delta
 
         return y
 
@@ -834,9 +939,11 @@ def train_gnn(
 
     es = EarlyStopping(
         patience=patience,
-        score_function=lambda engine: round(-engine.state.metrics["rmse"], 4),
+        score_function=lambda engine: -engine.state.metrics["rmse"],
+        min_delta=1e-4,
         trainer=trainer,
     )
+
     val_evaluator.add_event_handler(Events.EPOCH_COMPLETED, es)
 
     # train model
