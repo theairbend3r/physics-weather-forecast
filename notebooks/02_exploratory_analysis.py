@@ -31,6 +31,7 @@ def _():
 
     import physics_weather_forecast as pwf
 
+    pwf.viz.set_theme(context="paper", style="whitegrid")
     return Path, dataclass, datetime, field, mo, plt, pprint, pwf
 
 

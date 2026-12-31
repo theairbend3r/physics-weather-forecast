@@ -26,6 +26,7 @@ def _():
 
     import physics_weather_forecast as pwf
 
+    pwf.viz.set_theme(context="paper", style="whitegrid")
     return Path, datetime, math, mo, pl, plt, pwf, sns, timezone
 
 
@@ -296,7 +297,9 @@ def _(mo):
 
 @app.cell(expand_output=True)
 def _(pwf, stations_meta):
-    pwf.viz.plot_stations_on_map_nl(stations_meta, title="All Stations on Map")
+    pwf.viz.plot_stations_on_map_nl(
+        stations_meta, title="All Stations on Map", dark_theme=False
+    )
 
 
 @app.cell(hide_code=True)
@@ -476,6 +479,7 @@ def _(pl, pwf, station_ids_ml, stations_meta):
     pwf.viz.plot_stations_on_map_nl(
         stations_meta.filter(pl.col("station_id").is_in(station_ids_ml)),
         title="Selected Stations Based on Readings Available",
+        dark_theme=False,
     )
 
 
@@ -570,8 +574,9 @@ def _(mo):
 
 
 @app.cell
-def _(df_ml):
-    df_ml.write_parquet("./data/processed/weather_data_processed.parquet")
+def _():
+    # df_ml.write_parquet("./data/processed/weather_data_processed.parquet")
+    return
 
 
 if __name__ == "__main__":

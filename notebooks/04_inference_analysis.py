@@ -15,10 +15,71 @@ def _(mo):
 def _():
     import datetime
     import marimo as mo
+    import polars as pl
+    import seaborn as sns
+    import matplotlib.pyplot as plt
     import physics_weather_forecast as pwf
 
+    pwf.viz.set_theme(context="paper", style="whitegrid")
+
     device = "cpu"
-    return datetime, device, mo, pwf
+    return datetime, device, mo, pl, plt, pwf, sns
+
+
+@app.cell
+def _(pl, plt, sns):
+    def _():
+        results = pl.read_csv("./results/results.csv").with_columns(
+            label=pl.when(pl.col("input_features") == "temp_c")
+            .then(pl.col("model") + " (temp only)")
+            .otherwise(pl.col("model"))
+        )
+
+        fig, axes = plt.subplot_mosaic(
+            """
+            ab
+            cc
+            """,
+            figsize=(14, 7),
+            constrained_layout=True,
+        )
+
+        pdf = results.to_pandas()
+
+        sns.barplot(
+            data=pdf.sort_values("test_rmse"), x="test_rmse", y="label", ax=axes["a"]
+        ).set(title="Test RMSE by model", xlabel="RMSE", ylabel="model")
+
+        sns.barplot(
+            data=pdf.sort_values("test_skill_vs_persistence", ascending=False),
+            x="test_skill_vs_persistence",
+            y="label",
+            ax=axes["b"],
+            color="C1",
+        ).set(title="Test Skill vs Persistence", xlabel="skill", ylabel="model")
+
+        d = results.drop_nulls(subset=["num_params"]).sort("num_params").to_pandas()
+        sns.lineplot(
+            data=d,
+            x="num_params",
+            y="test_rmse",
+            marker="o",
+            markersize=10,
+            ax=axes["c"],
+        )
+        for _, r in d.iterrows():
+            axes["c"].annotate(
+                r["label"],
+                (r["num_params"], r["test_rmse"]),
+                fontsize=10,
+                xytext=(5, 4),
+                textcoords="offset points",
+            )
+        axes["c"].set(title="Params vs Test RMSE", xlabel="num params", ylabel="RMSE")
+
+        return fig
+
+    _()
 
 
 @app.cell
@@ -34,11 +95,11 @@ def _(datetime, device, pwf):
         device=device,
     )
 
-    plot_df = pwf.inference.make_rolling_predictions(
+    df = pwf.inference.make_rolling_predictions(
         weather_df=data.weather_df,
         stations_df=data.stations_df,
-        start_datetime=datetime.datetime(2022, 1, 5, 0, tzinfo=datetime.timezone.utc),
-        end_datetime=datetime.datetime(2022, 1, 10, 0, tzinfo=datetime.timezone.utc),
+        start_datetime=datetime.datetime(2024, 1, 1, 0, tzinfo=datetime.timezone.utc),
+        end_datetime=datetime.datetime(2024, 1, 4, 0, tzinfo=datetime.timezone.utc),
         history_hours=model_data["history_hours"],
         forecast_hours=model_data["forecast_hours"],
         input_features=list(data.feature_to_idx),
@@ -51,17 +112,40 @@ def _(datetime, device, pwf):
         step_hours=1,
         device=device,
     )
-    return data, model_data, plot_df
+    return data, df, model_data
 
 
 @app.cell(expand_output=True)
-def _(data, model_data, plot_df, pwf):
+def _(data, df, model_data, pwf):
     pwf.viz.plot_predictions(
         station_ids=data.station_to_idx.keys(),
         history_hours=model_data["history_hours"],
         forecast_hours=model_data["forecast_hours"],
-        plot_df=plot_df,
-        ncols=4,
+        plot_df=df,
+        ncols=3,
+    )
+
+
+@app.cell
+def _(data, df, pwf):
+    fig, err = pwf.viz.plot_station_errors(plot_df=df, stations_df=data.stations_df)
+    return err, fig
+
+
+@app.cell(expand_output=True)
+def _(fig):
+    fig
+
+
+@app.cell(expand_output=True)
+def _(data, err, pwf):
+    pwf.viz.plot_stations_on_map_nl(
+        df=err.join(
+            data.stations_df.select("station_id", "lat", "lon"), on="station_id"
+        ),
+        title="RMSE by Station",
+        hue="rmse",
+        figsize=(10, 10),
     )
 
 
