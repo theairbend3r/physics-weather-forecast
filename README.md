@@ -3,7 +3,11 @@
 Short-horizon temperature forecasting over Dutch KNMI weather stations, from
 classical baselines to spatio-temporal graph neural networks.
 
-![edges](./assets/edges.png)
+<!-- ![edges](./assets/edges.png) -->
+
+<p align="center">
+  <img src="./assets/edges.png" alt="plot" width="300"/>
+</p>
 
 ## Problem
 
