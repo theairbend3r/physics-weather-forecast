@@ -32,8 +32,26 @@ class Scaler:
         self._check_fitted()
         return arr * self.std_ + self.mean_
 
+    def inverse_transform_1d(self, arr: np.ndarray, feature_idx: int) -> np.ndarray:
+        self._check_fitted()
+        return arr * self.std_[feature_idx] + self.mean_[feature_idx]
+
     def _check_fitted(self):
         if self.mean_ is None:
             raise RuntimeError(
                 "Scaler not fitted. Call fit() on the training array first."
             )
+
+
+def scale_feature(train_arr, val_arr, test_arr, idx_to_feature, skip_features):
+    feature_idx_to_scale = [
+        i for i, f in idx_to_feature.items() if f not in skip_features
+    ]
+
+    scaler = Scaler(feature_idx_to_scale)
+
+    train_arr_scaled = scaler.fit_transform(arr=train_arr)
+    val_arr_scaled = scaler.transform(arr=val_arr)
+    test_arr_scaled = scaler.transform(arr=test_arr)
+
+    return train_arr_scaled, val_arr_scaled, test_arr_scaled, scaler

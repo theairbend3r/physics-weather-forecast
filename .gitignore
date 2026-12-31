@@ -18,6 +18,12 @@ data/meta/*
 !data/meta/.gitkeep
 !data/meta/stations_meta.csv
 
+artefacts/*
+!artefacts/.gitkeep
+
+results/*
+!results/.gitkeep
+
 # marimo
 __marimo__/
 
