@@ -389,7 +389,7 @@ def plot_predictions(
     span = humanize_timedelta(tmax - tmin)
     fig.suptitle(
         f"Data: targets {tmin} to {tmax} ({span})\nHistory {history_hours}h, Forecast +{forecast_hours}h",
-        fontsize=20,
+        fontsize=16,
     )
 
     for ax, station_id in zip(axes, station_ids):

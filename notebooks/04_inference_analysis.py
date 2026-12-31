@@ -146,6 +146,7 @@ def _(data, err, pwf):
         title="RMSE by Station",
         hue="rmse",
         figsize=(10, 10),
+        dark_theme=False,
     )
 
 
