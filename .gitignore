@@ -21,6 +21,9 @@ data/meta/*
 artefacts/*
 !artefacts/.gitkeep
 
+results/*
+!results/.gitkeep
+
 # marimo
 __marimo__/
 
